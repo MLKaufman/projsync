@@ -1,14 +1,24 @@
-//! push / pull / sync: transfer one-sided changes with rsync, then record the
-//! new base. Conflicts are left alone (resolution is milestone 3).
+//! push / pull / sync: transfer one-sided changes with rsync, resolve
+//! conflicts, then record the new base.
+//!
+//! Conflict resolution (a file changed differently on both sides):
+//! - `Win(side)`: that side's version overwrites the other.
+//! - `KeepBoth(side)`: that side's version ends up at the path; the other
+//!   version is first copied to `name.conflict-<host>.ext` on its own side
+//!   (and, for `sync`, carried to the other side too), so nothing is lost.
+//! - `Skip`: left as a conflict.
+//!
+//! `push` never changes local files and `pull` never changes remote files.
 
 use crate::{
     config::{Config, Remote, STATE_DIR},
     diff::{Action, Item},
     git,
+    manifest::FileEntry,
     remote::ssh_opts,
     state::{self, BASE_VERSION, Base, BaseEntry},
     status::{self, Report},
-    util::human_size,
+    util::{fmt_time, human_size, shell_quote},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -16,7 +26,7 @@ use std::{
     fs,
     io::{self, BufRead, IsTerminal, Write},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,17 +43,304 @@ impl Direction {
     fn pulls(self) -> bool {
         matches!(self, Direction::Pull | Direction::Both)
     }
+    /// Can this command write `side`'s version over the other side?
+    fn allows(self, winner: Side) -> bool {
+        match winner {
+            Side::Local => self.pushes(),
+            Side::Remote => self.pulls(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Local,
+    Remote,
+}
+
+impl Side {
+    fn other(self) -> Side {
+        match self {
+            Side::Local => Side::Remote,
+            Side::Remote => Side::Local,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Side::Local => "local",
+            Side::Remote => "remote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Win(Side),
+    KeepBoth(Side),
+    Skip,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
-    /// Skip the confirmation prompt.
+    /// Skip the confirmation prompt (and, without a strategy, skip conflicts).
     pub yes: bool,
     /// Pass --progress to rsync.
     pub progress: bool,
+    /// Conflicts: this side's version wins.
+    pub prefer: Option<Side>,
+    /// Conflicts: keep the losing version as a conflict copy.
+    pub keep_both: bool,
+}
+
+/// One file to copy, with the content it will have (for the base).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transfer {
+    pub path: String,
+    pub entry: BaseEntry,
+}
+
+impl Transfer {
+    fn of(path: &str, f: &FileEntry) -> Self {
+        Transfer {
+            path: path.to_string(),
+            entry: BaseEntry {
+                size: f.size,
+                hash: f.hash.clone(),
+            },
+        }
+    }
+}
+
+/// Copy `from` to `to` on `side`, before `from` is overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictCopy {
+    pub side: Side,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub path: String,
+    pub resolution: Resolution,
+    pub copy: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub push: Vec<Transfer>,
+    pub pull: Vec<Transfer>,
+    pub copies: Vec<ConflictCopy>,
+    pub decisions: Vec<Decision>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.push.is_empty() && self.pull.is_empty() && self.copies.is_empty()
+    }
+}
+
+/// Host labels used in conflict-copy names.
+pub struct Hosts {
+    pub local: String,
+    pub remote: String,
+}
+
+impl Hosts {
+    pub fn new(cfg: &Config) -> Self {
+        let remote = match Remote::parse(&cfg.remote) {
+            Ok(Remote::Ssh { host, .. }) => label(host.rsplit('@').next().unwrap_or(&host)),
+            _ => "remote".into(),
+        };
+        Hosts {
+            local: local_host_label(),
+            remote,
+        }
+    }
+    fn of(&self, s: Side) -> &str {
+        match s {
+            Side::Local => &self.local,
+            Side::Remote => &self.remote,
+        }
+    }
+}
+
+/// Short host name of this machine, safe for file names.
+pub fn local_host_label() -> String {
+    Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| label(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local".into())
+}
+
+fn label(host: &str) -> String {
+    host.split('.')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
+}
+
+/// `dir/sample.fastq.gz` → `dir/sample.conflict-host.fastq.gz` (the marker
+/// goes before the first extension so tools still recognise the file type),
+/// with `-2`, `-3`, ... added if that name is taken.
+pub fn conflict_name(path: &str, host: &str, taken: &HashSet<String>) -> String {
+    let (dir, file) = match path.rfind('/') {
+        Some(i) => (&path[..=i], &path[i + 1..]),
+        None => ("", path),
+    };
+    let lead = file.len() - file.trim_start_matches('.').len();
+    let split = file[lead..].find('.').map_or(file.len(), |i| lead + i);
+    let (stem, ext) = file.split_at(split);
+    (1..)
+        .map(|n| {
+            let suffix = if n == 1 {
+                String::new()
+            } else {
+                format!("-{n}")
+            };
+            format!("{dir}{stem}.conflict-{host}{suffix}{ext}")
+        })
+        .find(|c| !taken.contains(c))
+        .unwrap()
+}
+
+/// The resolution implied by the command-line flags (no prompting).
+pub fn auto_resolution(opts: &Opts, dir: Direction, item: &Item) -> Resolution {
+    if opts.prefer.is_none() && !opts.keep_both {
+        return Resolution::Skip;
+    }
+    let winner = opts.prefer.unwrap_or(match dir {
+        Direction::Push => Side::Local,
+        Direction::Pull => Side::Remote,
+        Direction::Both => newer(item),
+    });
+    if opts.keep_both {
+        Resolution::KeepBoth(winner)
+    } else {
+        Resolution::Win(winner)
+    }
+}
+
+fn newer(item: &Item) -> Side {
+    let mtime = |f: &Option<FileEntry>| f.as_ref().map_or(i64::MIN, |f| f.mtime);
+    if mtime(&item.remote) > mtime(&item.local) {
+        Side::Remote
+    } else {
+        Side::Local
+    }
+}
+
+/// Turn the report into transfers, given a resolution for each conflict.
+pub fn build_plan(
+    report: &Report,
+    dir: Direction,
+    hosts: &Hosts,
+    mut decide: impl FnMut(&Item) -> Result<Resolution>,
+) -> Result<Plan> {
+    let mut taken: HashSet<String> = report
+        .items
+        .iter()
+        .map(|i| i.path.clone())
+        .chain(report.local.skipped.iter().map(|s| s.path.clone()))
+        .chain(report.remote.skipped.iter().map(|s| s.path.clone()))
+        .collect();
+    let mut plan = Plan::default();
+    let entry = |i: &Item, s: Side| match s {
+        Side::Local => i.local.clone(),
+        Side::Remote => i.remote.clone(),
+    };
+
+    for i in &report.items {
+        match i.action {
+            Action::Push if dir.pushes() => plan
+                .push
+                .push(Transfer::of(&i.path, i.local.as_ref().unwrap())),
+            Action::Pull if dir.pulls() => plan
+                .pull
+                .push(Transfer::of(&i.path, i.remote.as_ref().unwrap())),
+            Action::Conflict => {
+                let res = decide(i)?;
+                let (winner, keep) = match res {
+                    Resolution::Skip => {
+                        plan.decisions.push(Decision {
+                            path: i.path.clone(),
+                            resolution: res,
+                            copy: None,
+                        });
+                        continue;
+                    }
+                    Resolution::Win(w) => (w, false),
+                    Resolution::KeepBoth(w) => (w, true),
+                };
+                if !dir.allows(winner) {
+                    bail!(
+                        "{}: this command cannot apply the {} version",
+                        i.path,
+                        winner.name()
+                    );
+                }
+                let win = Transfer::of(&i.path, &entry(i, winner).unwrap());
+                match winner {
+                    Side::Local => plan.push.push(win),
+                    Side::Remote => plan.pull.push(win),
+                }
+                let mut copy = None;
+                if keep {
+                    let loser = winner.other();
+                    let name = conflict_name(&i.path, hosts.of(loser), &taken);
+                    taken.insert(name.clone());
+                    plan.copies.push(ConflictCopy {
+                        side: loser,
+                        from: i.path.clone(),
+                        to: name.clone(),
+                    });
+                    // sync also carries the conflict copy across, so both sides match.
+                    if dir == Direction::Both {
+                        let t = Transfer::of(&name, &entry(i, loser).unwrap());
+                        match loser {
+                            Side::Local => plan.push.push(t),
+                            Side::Remote => plan.pull.push(t),
+                        }
+                    }
+                    copy = Some(name);
+                }
+                plan.decisions.push(Decision {
+                    path: i.path.clone(),
+                    resolution: res,
+                    copy,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(plan)
 }
 
 pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<()> {
+    if let Some(p) = opts.prefer
+        && !dir.allows(p)
+    {
+        bail!(
+            "--prefer {} cannot be used with {}: {}",
+            p.name(),
+            if dir == Direction::Push {
+                "push"
+            } else {
+                "pull"
+            },
+            if dir == Direction::Push {
+                "push never changes local files (use pull or sync)"
+            } else {
+                "pull never changes remote files (use push or sync)"
+            }
+        );
+    }
+
     let report = status::compute(root, cfg)?;
     if !report.blockers.is_empty() {
         bail!(
@@ -55,72 +352,175 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<()> 
         eprintln!("warning: {w}\n");
     }
 
-    let select = |a: Action, on: bool| -> Vec<&Item> {
-        if on {
-            report.items.iter().filter(|i| i.action == a).collect()
+    let hosts = Hosts::new(cfg);
+    let strategy = opts.prefer.is_some() || opts.keep_both;
+    let interactive = !strategy && !opts.yes && io::stdin().is_terminal();
+    let mut sticky: Option<char> = None;
+    let plan = build_plan(&report, dir, &hosts, |item| {
+        if interactive {
+            ask(item, dir, &mut sticky)
         } else {
-            Vec::new()
+            Ok(auto_resolution(&opts, dir, item))
         }
-    };
-    let push = select(Action::Push, dir.pushes());
-    let pull = select(Action::Pull, dir.pulls());
+    })?;
 
-    let conflicts = report.count(Action::Conflict).0;
-    if conflicts > 0 {
-        eprintln!(
-            "warning: {conflicts} conflict(s) will be skipped; conflict resolution is not implemented yet (see `projsync status`)\n"
-        );
-    }
     let old = state::load_base(root)?;
+    let skipped = plan
+        .decisions
+        .iter()
+        .filter(|d| d.resolution == Resolution::Skip)
+        .count();
 
-    if push.is_empty() && pull.is_empty() {
-        state::save_base(root, &next_base(&old, &report, &HashSet::new()))?;
+    if plan.is_empty() {
+        state::save_base(root, &next_base(&old, &report, &[]))?;
         println!("Nothing to transfer.");
+        if skipped > 0 {
+            eprintln!("{}", skip_note(skipped));
+        }
         return Ok(());
     }
 
-    print!("{}", plan("push (local → remote)", &push, false));
-    print!("{}", plan("pull (remote → local)", &pull, true));
+    print!("{}", render_plan(&plan));
+    if skipped > 0 {
+        eprintln!("{}\n", skip_note(skipped));
+    }
     if !opts.yes && !confirm("Proceed?")? {
         println!("Aborted; nothing transferred.");
         return Ok(());
     }
 
+    // Conflict copies first: they must exist before anything is overwritten.
+    make_copies(root, cfg, &plan.copies)?;
+
     // Record the base after each direction succeeds, so a failed pull
     // doesn't throw away a completed push.
-    let mut done = HashSet::new();
-    for (items, action) in [(&push, Action::Push), (&pull, Action::Pull)] {
-        if items.is_empty() {
+    let mut applied: Vec<&Transfer> = Vec::new();
+    for (list, push) in [(&plan.push, true), (&plan.pull, false)] {
+        if list.is_empty() {
             continue;
         }
-        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
-        rsync(root, cfg, &paths, action == Action::Push, opts.progress)?;
-        done.insert(action);
-        state::save_base(root, &next_base(&old, &report, &done))?;
+        let paths: Vec<&str> = list.iter().map(|t| t.path.as_str()).collect();
+        rsync(root, cfg, &paths, push, opts.progress)?;
+        applied.extend(list);
+        state::save_base(root, &next_base(&old, &report, &applied))?;
     }
     println!(
-        "Done: pushed {} file(s), pulled {} file(s).",
-        push.len(),
-        pull.len()
+        "Done: pushed {} file(s), pulled {} file(s), {} conflict copy(ies).",
+        plan.push.len(),
+        plan.pull.len(),
+        plan.copies.len()
     );
     Ok(())
 }
 
-fn plan(title: &str, items: &[&Item], from_remote: bool) -> String {
-    if items.is_empty() {
-        return String::new();
+fn skip_note(n: usize) -> String {
+    format!(
+        "{n} conflict(s) skipped. Resolve with --prefer local|remote, --keep-both, or interactively (no --yes)."
+    )
+}
+
+fn render_plan(plan: &Plan) -> String {
+    let mut s = String::new();
+    for (title, list) in [
+        ("push (local → remote)", &plan.push),
+        ("pull (remote → local)", &plan.pull),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        let total: u64 = list.iter().map(|t| t.entry.size).sum();
+        s += &format!("{title}: {} file(s), {}\n", list.len(), human_size(total));
+        for t in list {
+            s += &format!("    {}  ({})\n", t.path, human_size(t.entry.size));
+        }
+        s += "\n";
     }
-    let size = |i: &Item| {
-        if from_remote { &i.remote } else { &i.local }
-            .as_ref()
-            .map_or(0, |f| f.size)
+    if !plan.decisions.is_empty() {
+        s += "conflicts:\n";
+        for d in &plan.decisions {
+            let what = match d.resolution {
+                Resolution::Skip => "skipped".to_string(),
+                Resolution::Win(w) => format!(
+                    "{} version wins, {} version is OVERWRITTEN",
+                    w.name(),
+                    w.other().name()
+                ),
+                Resolution::KeepBoth(w) => format!(
+                    "{} version wins, {} version kept as {}",
+                    w.name(),
+                    w.other().name(),
+                    d.copy.as_deref().unwrap_or("?")
+                ),
+            };
+            s += &format!("    {}: {what}\n", d.path);
+        }
+        s += "\n";
+    }
+    s
+}
+
+/// Interactive choice for one conflict. A capital letter applies to the rest.
+fn ask(item: &Item, dir: Direction, sticky: &mut Option<char>) -> Result<Resolution> {
+    let choices: Vec<(char, &str)> = [
+        ('l', "[l]ocal wins"),
+        ('r', "[r]emote wins"),
+        ('b', "keep [b]oth"),
+        ('s', "[s]kip"),
+    ]
+    .into_iter()
+    .filter(|(c, _)| match c {
+        'l' => dir.allows(Side::Local),
+        'r' => dir.allows(Side::Remote),
+        _ => true,
+    })
+    .collect();
+
+    let to_res = |c: char| match c {
+        'l' => Resolution::Win(Side::Local),
+        'r' => Resolution::Win(Side::Remote),
+        'b' => Resolution::KeepBoth(match dir {
+            Direction::Push => Side::Local,
+            Direction::Pull => Side::Remote,
+            Direction::Both => newer(item),
+        }),
+        _ => Resolution::Skip,
     };
-    let total: u64 = items.iter().map(|i| size(i)).sum();
-    let mut s = format!("{title}: {} file(s), {}\n", items.len(), human_size(total));
-    for i in items {
-        s += &format!("    {}  ({})\n", i.path, human_size(size(i)));
+    if let Some(c) = *sticky {
+        return Ok(to_res(c));
     }
-    s + "\n"
+
+    let side = |f: &Option<FileEntry>| match f {
+        Some(f) => format!("{}, modified {}", human_size(f.size), fmt_time(f.mtime)),
+        None => "absent".into(),
+    };
+    let newer_side = newer(item);
+    let mark = |s: Side| if s == newer_side { "  (newer)" } else { "" };
+    eprintln!("\nconflict: {}", item.path);
+    eprintln!("  local : {}{}", side(&item.local), mark(Side::Local));
+    eprintln!("  remote: {}{}", side(&item.remote), mark(Side::Remote));
+    let menu = choices
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>()
+        .join(", ");
+    loop {
+        eprint!("  {menu}? (capital = all remaining) ");
+        io::stderr().flush()?;
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            bail!("end of input while resolving conflicts");
+        }
+        let Some(c) = line.trim().chars().next() else {
+            continue;
+        };
+        let lower = c.to_ascii_lowercase();
+        if choices.iter().any(|(k, _)| *k == lower) {
+            if c.is_ascii_uppercase() {
+                *sticky = Some(lower);
+            }
+            return Ok(to_res(lower));
+        }
+    }
 }
 
 fn confirm(question: &str) -> Result<bool> {
@@ -135,46 +535,105 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// The base after a run: in-sync files and successfully transferred files take
-/// their new hash; everything else keeps its old base entry. Paths gone from
-/// both sides are dropped; paths skipped on either side are kept as they were.
-pub fn next_base(old: &Base, report: &Report, done: &HashSet<Action>) -> Base {
-    let skipped: HashSet<&str> = report
-        .local
-        .skipped
+/// The base after a run: in-sync files and applied transfers take their new
+/// content; other paths keep their old entry. Paths gone from both sides are
+/// dropped; paths skipped on either side are kept as they were.
+pub fn next_base(old: &Base, report: &Report, applied: &[&Transfer]) -> Base {
+    let keep: HashSet<&str> = report
+        .items
         .iter()
-        .chain(&report.remote.skipped)
-        .map(|s| s.path.as_str())
+        .map(|i| i.path.as_str())
+        .chain(report.local.skipped.iter().map(|s| s.path.as_str()))
+        .chain(report.remote.skipped.iter().map(|s| s.path.as_str()))
         .collect();
     let mut files: BTreeMap<String, BaseEntry> = old
         .files
         .iter()
-        .filter(|(p, _)| skipped.contains(p.as_str()))
+        .filter(|(p, _)| keep.contains(p.as_str()))
         .map(|(p, e)| (p.clone(), e.clone()))
         .collect();
-
-    for i in &report.items {
-        let new = match i.action {
-            Action::InSync => i.local.as_ref(),
-            Action::Push if done.contains(&Action::Push) => i.local.as_ref(),
-            Action::Pull if done.contains(&Action::Pull) => i.remote.as_ref(),
-            _ => None,
-        };
-        let entry = match new {
-            Some(f) => Some(BaseEntry {
+    for i in report.items.iter().filter(|i| i.action == Action::InSync) {
+        let f = i.local.as_ref().unwrap();
+        files.insert(
+            i.path.clone(),
+            BaseEntry {
                 size: f.size,
                 hash: f.hash.clone(),
-            }),
-            None => old.files.get(&i.path).cloned(),
-        };
-        if let Some(e) = entry {
-            files.insert(i.path.clone(), e);
-        }
+            },
+        );
+    }
+    for t in applied {
+        files.insert(t.path.clone(), t.entry.clone());
     }
     Base {
         version: BASE_VERSION,
         files,
     }
+}
+
+fn remote_root(cfg: &Config) -> Result<Remote> {
+    Ok(match Remote::parse(&cfg.remote)? {
+        Remote::Local(p) => Remote::Local(git::resolve_root(&p)?),
+        r => r,
+    })
+}
+
+/// Make conflict copies (`cp -p`, never overwriting) on the side they belong to.
+fn make_copies(root: &Path, cfg: &Config, copies: &[ConflictCopy]) -> Result<()> {
+    if copies.is_empty() {
+        return Ok(());
+    }
+    for c in copies.iter().filter(|c| c.side == Side::Local) {
+        copy_local(root, &c.from, &c.to)?;
+    }
+    let remote: Vec<&ConflictCopy> = copies.iter().filter(|c| c.side == Side::Remote).collect();
+    if remote.is_empty() {
+        return Ok(());
+    }
+    match remote_root(cfg)? {
+        Remote::Local(r) => {
+            for c in remote {
+                copy_local(&r, &c.from, &c.to)?;
+            }
+        }
+        Remote::Ssh { host, path } => {
+            let mut script = format!("set -e\ncd {}\n", shell_quote(&path));
+            for c in remote {
+                let (from, to) = (shell_quote(&c.from), shell_quote(&c.to));
+                script += &format!(
+                    "if [ -e {to} ] || [ -L {to} ]; then echo \"projsync: \"{to}\" already exists\" >&2; exit 3; fi\ncp -p -- {from} {to}\n"
+                );
+            }
+            let mut child = Command::new("ssh")
+                .args(ssh_opts())
+                .arg(&host)
+                .arg("sh -s")
+                .stdin(Stdio::piped())
+                .spawn()
+                .context("running ssh")?;
+            child.stdin.take().unwrap().write_all(script.as_bytes())?;
+            let st = child.wait()?;
+            if !st.success() {
+                bail!("making conflict copies on {host} failed ({st}); nothing was transferred");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_local(root: &Path, from: &str, to: &str) -> Result<()> {
+    let (src, dst) = (root.join(from), root.join(to));
+    if fs::symlink_metadata(&dst).is_ok() {
+        bail!("conflict copy {} already exists", dst.display());
+    }
+    let mtime = fs::metadata(&src)?.modified()?;
+    fs::copy(&src, &dst)
+        .with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
+    fs::File::options()
+        .write(true)
+        .open(&dst)?
+        .set_modified(mtime)?;
+    Ok(())
 }
 
 /// `rsync -t --partial --files-from` between the two clone roots.
@@ -196,8 +655,8 @@ fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) 
     if progress {
         cmd.arg("--progress");
     }
-    let other = match Remote::parse(&cfg.remote)? {
-        Remote::Local(p) => format!("{}/", git::resolve_root(&p)?.display()),
+    let other = match remote_root(cfg)? {
+        Remote::Local(p) => format!("{}/", p.display()),
         Remote::Ssh { host, path } => {
             cmd.arg("-e").arg(format!("ssh {}", ssh_opts().join(" ")));
             format!("{host}:{path}/")
@@ -222,29 +681,171 @@ fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{git::GitState, manifest::FileEntry, manifest::Skipped, status::Side};
+    use crate::{git::GitState, manifest::Skipped, status::Side as SideInfo};
 
-    fn fe(p: &str, h: &str) -> Option<FileEntry> {
-        Some(FileEntry { path: p.into(), size: 1, mtime: 0, hash: h.into() })
+    fn fe(p: &str, h: &str, mtime: i64) -> Option<FileEntry> {
+        Some(FileEntry {
+            path: p.into(),
+            size: 1,
+            mtime,
+            hash: h.into(),
+        })
     }
     fn item(p: &str, a: Action, l: &str, r: &str) -> Item {
-        let opt = |h: &str| if h.is_empty() { None } else { fe(p, h) };
-        Item { path: p.into(), action: a, local: opt(l), remote: opt(r) }
+        let opt = |h: &str, m| if h.is_empty() { None } else { fe(p, h, m) };
+        // remote copies are "newer" (mtime 2 vs 1)
+        Item {
+            path: p.into(),
+            action: a,
+            local: opt(l, 1),
+            remote: opt(r, 2),
+        }
     }
-    fn side(skipped: &[&str]) -> Side {
-        Side {
+    fn side(skipped: &[&str]) -> SideInfo {
+        SideInfo {
             root: String::new(),
             git: GitState::default(),
             files: 0,
             bytes: 0,
             skipped: skipped
                 .iter()
-                .map(|p| Skipped { path: p.to_string(), reason: String::new() })
+                .map(|p| Skipped {
+                    path: p.to_string(),
+                    reason: String::new(),
+                })
                 .collect(),
         }
     }
     fn be(h: &str) -> BaseEntry {
-        BaseEntry { size: 1, hash: h.into() }
+        BaseEntry {
+            size: 1,
+            hash: h.into(),
+        }
+    }
+    fn report(items: Vec<Item>, skipped: &[&str]) -> Report {
+        Report {
+            local: side(skipped),
+            remote: side(&[]),
+            blockers: vec![],
+            warnings: vec![],
+            items,
+        }
+    }
+    fn hosts() -> Hosts {
+        Hosts {
+            local: "mac".into(),
+            remote: "alpine".into(),
+        }
+    }
+    fn paths(ts: &[Transfer]) -> Vec<(&str, &str)> {
+        ts.iter()
+            .map(|t| (t.path.as_str(), t.entry.hash.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn conflict_names() {
+        let none = HashSet::new();
+        assert_eq!(
+            conflict_name("a/b/s.fastq.gz", "mac", &none),
+            "a/b/s.conflict-mac.fastq.gz"
+        );
+        assert_eq!(conflict_name("README", "mac", &none), "README.conflict-mac");
+        assert_eq!(
+            conflict_name("d/.env.local", "h", &none),
+            "d/.env.conflict-h.local"
+        );
+        assert_eq!(conflict_name(".hidden", "h", &none), ".hidden.conflict-h");
+        let taken = HashSet::from([
+            "x.conflict-h.csv".to_string(),
+            "x.conflict-h-2.csv".to_string(),
+        ]);
+        assert_eq!(conflict_name("x.csv", "h", &taken), "x.conflict-h-3.csv");
+        assert_eq!(
+            label("me@dtn01.rc.colorado.edu".rsplit('@').next().unwrap()),
+            "dtn01"
+        );
+    }
+
+    #[test]
+    fn auto_resolutions() {
+        let i = item("c", Action::Conflict, "1", "2");
+        let o = |prefer, keep_both| Opts {
+            prefer,
+            keep_both,
+            ..Default::default()
+        };
+        use Resolution::*;
+        assert_eq!(auto_resolution(&o(None, false), Direction::Both, &i), Skip);
+        assert_eq!(
+            auto_resolution(&o(None, true), Direction::Push, &i),
+            KeepBoth(Side::Local)
+        );
+        assert_eq!(
+            auto_resolution(&o(None, true), Direction::Pull, &i),
+            KeepBoth(Side::Remote)
+        );
+        assert_eq!(
+            auto_resolution(&o(None, true), Direction::Both, &i),
+            KeepBoth(Side::Remote)
+        ); // newer
+        assert_eq!(
+            auto_resolution(&o(Some(Side::Local), true), Direction::Both, &i),
+            KeepBoth(Side::Local)
+        );
+        assert_eq!(
+            auto_resolution(&o(Some(Side::Local), false), Direction::Both, &i),
+            Win(Side::Local)
+        );
+    }
+
+    #[test]
+    fn plan_keep_both_sync_carries_copy_across() {
+        let r = report(
+            vec![
+                item("p", Action::Push, "p", ""),
+                item("q", Action::Pull, "", "q"),
+                item("c.txt", Action::Conflict, "L", "R"),
+            ],
+            &[],
+        );
+        let plan = build_plan(&r, Direction::Both, &hosts(), |_| {
+            Ok(Resolution::KeepBoth(Side::Local))
+        })
+        .unwrap();
+        assert_eq!(paths(&plan.push), [("p", "p"), ("c.txt", "L")]);
+        assert_eq!(
+            paths(&plan.pull),
+            [("q", "q"), ("c.conflict-alpine.txt", "R")]
+        );
+        assert_eq!(
+            plan.copies,
+            [ConflictCopy {
+                side: Side::Remote,
+                from: "c.txt".into(),
+                to: "c.conflict-alpine.txt".into()
+            }]
+        );
+
+        // push: the copy stays on the remote; nothing is pulled.
+        let plan = build_plan(&r, Direction::Push, &hosts(), |_| {
+            Ok(Resolution::KeepBoth(Side::Local))
+        })
+        .unwrap();
+        assert_eq!(paths(&plan.push), [("p", "p"), ("c.txt", "L")]);
+        assert!(plan.pull.is_empty());
+        assert_eq!(plan.copies.len(), 1);
+
+        // A command can't apply a version it isn't allowed to write.
+        assert!(
+            build_plan(&r, Direction::Push, &hosts(), |_| Ok(Resolution::Win(
+                Side::Remote
+            )))
+            .is_err()
+        );
+        let plan = build_plan(&r, Direction::Pull, &hosts(), |_| Ok(Resolution::Skip)).unwrap();
+        assert_eq!(paths(&plan.pull), [("q", "q")]);
+        assert_eq!(plan.decisions[0].resolution, Resolution::Skip);
     }
 
     #[test]
@@ -259,26 +860,30 @@ mod tests {
                 ("pull".into(), be("0")),
             ]),
         };
-        let report = Report {
-            local: side(&["skip"]),
-            remote: side(&[]),
-            blockers: vec![],
-            warnings: vec![],
-            items: vec![
+        let r = report(
+            vec![
                 item("conf", Action::Conflict, "1", "2"),
                 item("dl", Action::DeletedLocally, "", "d"),
                 item("push", Action::Push, "p", ""),
                 item("pull", Action::Pull, "0", "q"),
                 item("same", Action::InSync, "x", "x"),
             ],
+            &["skip"],
+        );
+        let pushed = Transfer {
+            path: "push".into(),
+            entry: be("p"),
         };
-        let b = next_base(&old, &report, &HashSet::from([Action::Push]));
-        let got: Vec<(&str, &str)> =
-            b.files.iter().map(|(p, e)| (p.as_str(), e.hash.as_str())).collect();
+        let b = next_base(&old, &r, &[&pushed]);
+        let got: Vec<(&str, &str)> = b
+            .files
+            .iter()
+            .map(|(p, e)| (p.as_str(), e.hash.as_str()))
+            .collect();
         assert_eq!(
             got,
             vec![
-                ("conf", "0"), // conflict: untouched
+                ("conf", "0"), // unresolved conflict: untouched
                 ("dl", "d"),   // deletion not propagated: still remembered
                 ("pull", "0"), // pull not done: untouched
                 ("push", "p"),
@@ -286,7 +891,5 @@ mod tests {
                 ("skip", "s"),
             ]
         );
-        let b = next_base(&old, &report, &HashSet::from([Action::Push, Action::Pull]));
-        assert_eq!(b.files["pull"].hash, "q");
     }
 }

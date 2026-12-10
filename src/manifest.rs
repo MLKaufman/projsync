@@ -190,7 +190,13 @@ mod tests {
 
     #[test]
     fn excludes() {
-        let e = ex(&["work/**", ".nextflow*", ".snakemake/**", "renv/library/**", "*.tmp"]);
+        let e = ex(&[
+            "work/**",
+            ".nextflow*",
+            ".snakemake/**",
+            "renv/library/**",
+            "*.tmp",
+        ]);
         assert!(e.is_excluded("work/ab/cd/file.bam"));
         assert!(e.is_excluded(".nextflow.log"));
         assert!(e.is_excluded(".nextflow/history"));
@@ -221,7 +227,12 @@ mod tests {
         // Same size, mtime restored: the cached (now stale) hash is reused.
         let mtime = fs::metadata(&f).unwrap().modified().unwrap();
         fs::write(&f, "bbbb").unwrap();
-        fs::File::options().write(true).open(&f).unwrap().set_modified(mtime).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
         let cache = HashMap::from([("x".to_string(), first.clone())]);
         assert_eq!(entry_for(d.path(), "x", &cache).unwrap().hash, first.hash);
 

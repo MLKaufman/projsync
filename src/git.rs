@@ -44,10 +44,7 @@ fn split_z(bytes: Vec<u8>) -> Result<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(|s| {
             String::from_utf8(s.to_vec()).with_context(|| {
-                format!(
-                    "non-UTF-8 path from git: {:?}",
-                    String::from_utf8_lossy(s)
-                )
+                format!("non-UTF-8 path from git: {:?}", String::from_utf8_lossy(s))
             })
         })
         .collect()
@@ -80,13 +77,22 @@ pub fn resolve_root(path: &Path) -> Result<PathBuf> {
 pub fn ignored_files(root: &Path) -> Result<Vec<String>> {
     split_z(ok(
         root,
-        &["ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ],
     )?)
 }
 
 /// Untracked files that are NOT ignored: neither git nor projsync syncs them.
 pub fn untracked_unignored(root: &Path) -> Result<Vec<String>> {
-    split_z(ok(root, &["ls-files", "-z", "--others", "--exclude-standard"])?)
+    split_z(ok(
+        root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,7 +107,10 @@ pub struct GitState {
 }
 
 pub fn state(root: &Path) -> Result<GitState> {
-    let porcelain = ok(root, &["status", "--porcelain=v1", "-z", "--untracked-files=no"])?;
+    let porcelain = ok(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
+    )?;
     Ok(GitState {
         branch: opt(root, &["symbolic-ref", "-q", "--short", "HEAD"])?,
         head: opt(root, &["rev-parse", "--verify", "-q", "HEAD"])?,

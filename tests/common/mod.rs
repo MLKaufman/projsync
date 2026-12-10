@@ -23,7 +23,12 @@ impl Fixture {
         let home = t.join("home");
         fs::create_dir(&home).unwrap();
         let (origin, local, remote) = (t.join("origin.git"), t.join("local"), t.join("remote"));
-        let f = Fixture { _tmp: tmp, home, local: local.clone(), remote: remote.clone() };
+        let f = Fixture {
+            _tmp: tmp,
+            home,
+            local: local.clone(),
+            remote: remote.clone(),
+        };
 
         f.git(&t, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
         f.git(&t, &["init", "-q", "-b", "main", "local"]);
@@ -39,7 +44,10 @@ impl Fixture {
         fs::write(local.join("README.md"), "tracked\n").unwrap();
         f.git(&local, &["add", "-A"]);
         f.git(&local, &["commit", "-q", "-m", "init"]);
-        f.git(&local, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        f.git(
+            &local,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
         f.git(&local, &["push", "-q", "-u", "origin", "main"]);
         f.git(&t, &["clone", "-q", origin.to_str().unwrap(), "remote"]);
         f
@@ -59,7 +67,11 @@ impl Fixture {
         c.args(args).current_dir(cwd);
         self.envs(&mut c);
         let out = c.output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     pub fn projsync(&self, cwd: &Path, args: &[&str]) -> Output {
@@ -71,7 +83,11 @@ impl Fixture {
 
     pub fn status(&self) -> Value {
         let out = self.projsync(&self.local, &["status", "--json"]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     }
 }
@@ -87,7 +103,12 @@ pub fn actions(v: &Value) -> Vec<(String, String)> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| (i["path"].as_str().unwrap().into(), i["action"].as_str().unwrap().into()))
+        .map(|i| {
+            (
+                i["path"].as_str().unwrap().into(),
+                i["action"].as_str().unwrap().into(),
+            )
+        })
         .collect()
 }
 

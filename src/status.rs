@@ -86,7 +86,9 @@ pub fn compute(root: &Path, cfg: &Config) -> Result<Report> {
         if !m.skipped.is_empty() {
             warnings.push(list(
                 &format!("{name}: {} ignored path(s) skipped", m.skipped.len()),
-                m.skipped.iter().map(|s| format!("{} ({})", s.path, s.reason)),
+                m.skipped
+                    .iter()
+                    .map(|s| format!("{} ({})", s.path, s.reason)),
             ));
         }
     }
@@ -168,7 +170,10 @@ pub fn render(r: &Report, verbose: bool) -> String {
     let _ = writeln!(o, "remote: {}", side_line(&r.remote));
 
     if !r.blockers.is_empty() {
-        let _ = writeln!(o, "\ngit is not in sync; push/pull will refuse until fixed:");
+        let _ = writeln!(
+            o,
+            "\ngit is not in sync; push/pull will refuse until fixed:"
+        );
         for b in &r.blockers {
             let _ = writeln!(o, "  ✗ {b}");
         }
@@ -182,7 +187,10 @@ pub fn render(r: &Report, verbose: bool) -> String {
         (Action::Pull, "to pull (remote → local)"),
         (Action::Conflict, "CONFLICTS (changed on both sides)"),
         (Action::DeletedLocally, "deleted locally (not propagated)"),
-        (Action::DeletedRemotely, "deleted on remote (not propagated)"),
+        (
+            Action::DeletedRemotely,
+            "deleted on remote (not propagated)",
+        ),
     ];
     let mut any = false;
     for (action, title) in sections {
@@ -208,11 +216,21 @@ pub fn render(r: &Report, verbose: bool) -> String {
             };
         }
     }
+    if r.count(Action::Conflict).0 > 0 {
+        let _ = writeln!(
+            o,
+            "\nResolve conflicts with `projsync sync` (asks per file), or --prefer local|remote, or --keep-both."
+        );
+    }
     let (n, bytes) = r.count(Action::InSync);
     if any {
         let _ = writeln!(o, "\nin sync: {n} file(s), {}", human_size(bytes));
     } else {
-        let _ = writeln!(o, "\nEverything in sync: {n} file(s), {}", human_size(bytes));
+        let _ = writeln!(
+            o,
+            "\nEverything in sync: {n} file(s), {}",
+            human_size(bytes)
+        );
     }
     if verbose {
         for i in r.items.iter().filter(|i| i.action == Action::InSync) {

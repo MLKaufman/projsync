@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use projsync::{
     config::{CONFIG_FILE, Config, Remote, STATE_DIR},
     git, remote, status,
-    sync::{self, Direction},
+    sync::{self, Direction, Side},
     util::human_size,
 };
 use std::{fs, path::PathBuf};
@@ -64,6 +64,21 @@ struct TransferArgs {
     /// Show per-file rsync progress
     #[arg(long)]
     progress: bool,
+    /// Resolve conflicts with this side's version (the other is overwritten
+    /// unless --keep-both)
+    #[arg(long, value_enum)]
+    prefer: Option<PreferArg>,
+    /// Resolve conflicts keeping both versions: the losing one is saved as
+    /// name.conflict-<host>.ext. Winner: --prefer, else local for push,
+    /// remote for pull, newer for sync
+    #[arg(long)]
+    keep_both: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum PreferArg {
+    Local,
+    Remote,
 }
 
 fn main() {
@@ -122,6 +137,11 @@ fn transfer(dir: Direction, a: TransferArgs) -> Result<()> {
     let opts = sync::Opts {
         yes: a.yes,
         progress: a.progress,
+        prefer: a.prefer.map(|p| match p {
+            PreferArg::Local => Side::Local,
+            PreferArg::Remote => Side::Remote,
+        }),
+        keep_both: a.keep_both,
     };
     sync::run(&root, &cfg, dir, opts)
 }
@@ -131,7 +151,10 @@ fn init(remote: &str, force: bool) -> Result<()> {
     Remote::parse(remote)?;
     let cfg_path = root.join(CONFIG_FILE);
     if cfg_path.exists() && !force {
-        bail!("{} already exists (use --force to overwrite)", cfg_path.display());
+        bail!(
+            "{} already exists (use --force to overwrite)",
+            cfg_path.display()
+        );
     }
     let text = format!(
         r#"# projsync config. Commit this file.
@@ -153,14 +176,21 @@ exclude = ["work/**", ".nextflow*", ".snakemake/**", "renv/library/**"]
 
     let gi = root.join(".gitignore");
     let existing = fs::read_to_string(&gi).unwrap_or_default();
-    let ignored = existing.lines().map(str::trim).any(|l| {
-        matches!(l, ".projsync" | ".projsync/" | "/.projsync" | "/.projsync/")
-    });
+    let ignored = existing
+        .lines()
+        .map(str::trim)
+        .any(|l| matches!(l, ".projsync" | ".projsync/" | "/.projsync" | "/.projsync/"));
     if !ignored {
-        let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+        let sep = if existing.is_empty() || existing.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
         fs::write(&gi, format!("{existing}{sep}{STATE_DIR}/\n"))?;
         println!("added {STATE_DIR}/ to .gitignore");
     }
-    println!("next: commit .projsync.toml and .gitignore, push, pull on the remote, then `projsync status`");
+    println!(
+        "next: commit .projsync.toml and .gitignore, push, pull on the remote, then `projsync status`"
+    );
     Ok(())
 }

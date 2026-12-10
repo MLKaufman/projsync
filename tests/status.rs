@@ -42,7 +42,10 @@ fn classifies_without_base() {
     // Human output.
     let out = f.projsync(&f.local, &["status"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("to push (local → remote): 1 file(s)"), "{text}");
+    assert!(
+        text.contains("to push (local → remote): 1 file(s)"),
+        "{text}"
+    );
     assert!(text.contains("CONFLICTS"), "{text}");
 
     // Status is read-only apart from the hash cache.
@@ -94,7 +97,10 @@ fn reports_git_blockers() {
 
     let v = f.status();
     let b = v["blockers"].to_string();
-    assert!(b.contains("remote: tracked files have uncommitted changes"), "{b}");
+    assert!(
+        b.contains("remote: tracked files have uncommitted changes"),
+        "{b}"
+    );
     assert!(b.contains("local: HEAD"), "{b}");
     assert!(b.contains("differs from upstream"), "{b}");
     assert!(b.contains("local HEAD") && b.contains("remote HEAD"), "{b}");
@@ -115,11 +121,18 @@ fn manifest_command() {
     let f = Fixture::new();
     write(&f.remote, "results/r.csv", "abc");
     let out = f.projsync(&f.remote, &["manifest", "--json", "."]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let m: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["version"], 1);
     assert_eq!(m["files"][0]["path"], "results/r.csv");
-    assert_eq!(m["files"][0]["hash"], blake3::hash(b"abc").to_hex().as_str());
+    assert_eq!(
+        m["files"][0]["hash"],
+        blake3::hash(b"abc").to_hex().as_str()
+    );
 
     // Must be pointed at the top of a clone, not a subdirectory.
     let out = f.projsync(&f.remote, &["manifest", "--json", "results"]);
@@ -136,12 +149,27 @@ fn init_writes_config_and_gitignore() {
     fs::write(dir.join(".gitignore"), "data/").unwrap(); // no trailing newline
 
     let out = f.projsync(&dir, &["init", "alpine:/pl/active/lab/proj-x"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let cfg = projsync::config::Config::load(&dir).unwrap();
     assert_eq!(cfg.remote, "alpine:/pl/active/lab/proj-x");
-    assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "data/\n.projsync/\n");
+    assert_eq!(
+        fs::read_to_string(dir.join(".gitignore")).unwrap(),
+        "data/\n.projsync/\n"
+    );
 
     assert!(!f.projsync(&dir, &["init", "alpine:/x"]).status.success());
-    assert!(!f.projsync(&dir, &["init", "--force", "alpine:/a b"]).status.success());
-    assert!(f.projsync(&dir, &["init", "--force", "alpine:/x"]).status.success());
+    assert!(
+        !f.projsync(&dir, &["init", "--force", "alpine:/a b"])
+            .status
+            .success()
+    );
+    assert!(
+        f.projsync(&dir, &["init", "--force", "alpine:/x"])
+            .status
+            .success()
+    );
 }

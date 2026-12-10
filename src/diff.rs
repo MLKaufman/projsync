@@ -117,16 +117,25 @@ mod tests {
     }
 
     fn fe(p: &str, h: &str) -> FileEntry {
-        FileEntry { path: p.into(), size: 1, mtime: 0, hash: h.into() }
+        FileEntry {
+            path: p.into(),
+            size: 1,
+            mtime: 0,
+            hash: h.into(),
+        }
     }
 
     #[test]
     fn three_way_merges_and_ignores() {
         let local = [fe("a", "1"), fe("b", "2"), fe("s", "x")];
         let remote = [fe("b", "2"), fe("c", "3")];
-        let base = BTreeMap::from([
-            ("gone".to_string(), BaseEntry { size: 1, hash: "9".into() }),
-        ]);
+        let base = BTreeMap::from([(
+            "gone".to_string(),
+            BaseEntry {
+                size: 1,
+                hash: "9".into(),
+            },
+        )]);
         let ignore = HashSet::from(["s".to_string()]);
         let got: Vec<(String, Action)> = three_way(&local, &remote, &base, &ignore)
             .into_iter()

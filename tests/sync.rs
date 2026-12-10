@@ -29,19 +29,32 @@ fn push_copies_local_changes_only() {
     write(&f.remote, "results/r.csv", "remote");
 
     let out = ok(&f, &["push", "--yes"]);
-    assert!(out.contains("Done: pushed 1 file(s), pulled 0 file(s)"), "{out}");
+    assert!(
+        out.contains("Done: pushed 1 file(s), pulled 0 file(s)"),
+        "{out}"
+    );
     assert_eq!(read(&f.remote, "data/sub dir/a b.txt"), "local");
     assert!(!f.remote.join("data/work/x").exists());
     assert!(!f.remote.join("data/x.tmp").exists());
-    assert!(!f.local.join("results/r.csv").exists(), "push must not pull");
+    assert!(
+        !f.local.join("results/r.csv").exists(),
+        "push must not pull"
+    );
 
     // mtime preserved (rsync -t), to the second.
-    let m = |p: &std::path::Path| fs::metadata(p.join("data/sub dir/a b.txt")).unwrap().mtime();
+    let m = |p: &std::path::Path| {
+        fs::metadata(p.join("data/sub dir/a b.txt"))
+            .unwrap()
+            .mtime()
+    };
     assert_eq!(m(&f.local), m(&f.remote));
 
     assert_eq!(
         actions(&f.status()),
-        vec![s("data/sub dir/a b.txt", "in_sync"), s("results/r.csv", "pull")]
+        vec![
+            s("data/sub dir/a b.txt", "in_sync"),
+            s("results/r.csv", "pull")
+        ]
     );
 }
 
@@ -57,10 +70,14 @@ fn sync_both_ways_then_follow_up_changes_use_base() {
 
     let out = f.projsync(&f.local, &["sync", "--yes"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("1 conflict(s) will be skipped"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 conflict(s) skipped"));
     assert_eq!(read(&f.remote, "data/l.txt"), "l");
     assert_eq!(read(&f.local, "results/r.csv"), "r");
-    assert_eq!(read(&f.local, "data/c.txt"), "local c", "conflict left alone");
+    assert_eq!(
+        read(&f.local, "data/c.txt"),
+        "local c",
+        "conflict left alone"
+    );
     assert_eq!(read(&f.remote, "data/c.txt"), "remote c!");
 
     let base = projsync::state::load_base(&f.local).unwrap();
@@ -83,7 +100,11 @@ fn sync_both_ways_then_follow_up_changes_use_base() {
     ok(&f, &["sync", "--yes"]);
     assert_eq!(read(&f.local, "results/r.csv"), "r v2");
     assert_eq!(read(&f.remote, "data/same.txt"), "same v2");
-    assert_eq!(read(&f.remote, "data/l.txt"), "l", "deletion not propagated");
+    assert_eq!(
+        read(&f.remote, "data/l.txt"),
+        "l",
+        "deletion not propagated"
+    );
     assert_eq!(
         actions(&f.status()),
         vec![
@@ -113,7 +134,12 @@ fn nothing_to_do_records_base() {
     write(&f.remote, "data/a", "a");
     let out = ok(&f, &["sync"]); // no --yes needed: nothing to confirm
     assert!(out.contains("Nothing to transfer"), "{out}");
-    assert!(projsync::state::load_base(&f.local).unwrap().files.contains_key("data/a"));
+    assert!(
+        projsync::state::load_base(&f.local)
+            .unwrap()
+            .files
+            .contains_key("data/a")
+    );
 }
 
 #[test]
@@ -125,7 +151,10 @@ fn refuses_when_git_not_in_sync() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("refusing to transfer"), "{err}");
-    assert!(err.contains("remote: tracked files have uncommitted changes"), "{err}");
+    assert!(
+        err.contains("remote: tracked files have uncommitted changes"),
+        "{err}"
+    );
     assert!(!f.remote.join("data/a").exists());
 }
 
