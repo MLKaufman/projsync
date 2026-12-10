@@ -10,6 +10,8 @@ use std::{collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::Path};
 /// Bumped when the JSON shape changes; both sides must agree.
 pub const MANIFEST_VERSION: u32 = 1;
 const HASH_CACHE: &str = "hashcache.json";
+/// Checksum file written by `projsync archive` at the root of the archived clone.
+pub const ARCHIVE_MANIFEST: &str = "MANIFEST.blake3";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileEntry {
@@ -36,6 +38,9 @@ pub struct Manifest {
     pub git: GitState,
     pub files: Vec<FileEntry>,
     pub skipped: Vec<Skipped>,
+    /// The clone root is not writable (e.g. sealed by `archive --read-only`).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl Manifest {
@@ -73,7 +78,10 @@ impl Excludes {
 
     /// True if `path` or any of its parent directories matches.
     pub fn is_excluded(&self, path: &str) -> bool {
-        if path == STATE_DIR || path.starts_with(&format!("{STATE_DIR}/")) {
+        if path == STATE_DIR
+            || path == ARCHIVE_MANIFEST
+            || path.starts_with(&format!("{STATE_DIR}/"))
+        {
             return true;
         }
         self.set.is_match(path)
@@ -91,10 +99,17 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 
 /// Build the manifest for the clone at `root` (already resolved to the repo top).
 /// Hashes are reused from this side's hash cache when size and mtime match.
-pub fn build(root: &Path, excludes: &Excludes) -> Result<Manifest> {
-    let git = git::state(root)?;
+/// With `use_cache` false every file is re-read (the fresh hashes still
+/// refresh the cache).
+pub fn build(root: &Path, excludes: &Excludes, use_cache: bool) -> Result<Manifest> {
+    let mut git = git::state(root)?;
+    git.untracked.retain(|p| p != ARCHIVE_MANIFEST);
     let candidates = git::ignored_files(root)?;
-    let cache = load_cache(root);
+    let cache = if use_cache {
+        load_cache(root)
+    } else {
+        HashMap::new()
+    };
 
     let results: Vec<Result<FileEntry, Skipped>> = candidates
         .par_iter()
@@ -122,6 +137,9 @@ pub fn build(root: &Path, excludes: &Excludes) -> Result<Manifest> {
         git,
         files,
         skipped,
+        read_only: fs::metadata(root)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false),
     })
 }
 

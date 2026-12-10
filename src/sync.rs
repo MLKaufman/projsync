@@ -13,9 +13,8 @@
 use crate::{
     config::{Config, Remote, STATE_DIR},
     diff::{Action, Item},
-    git,
     manifest::FileEntry,
-    remote::ssh_opts,
+    remote::{self, ssh_opts},
     state::{self, BASE_VERSION, Base, BaseEntry},
     status::{self, Report},
     util::{fmt_time, human_size, shell_quote},
@@ -26,7 +25,7 @@ use std::{
     fs,
     io::{self, BufRead, IsTerminal, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,7 +320,15 @@ pub fn build_plan(
     Ok(plan)
 }
 
-pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<()> {
+/// What a run did, for callers such as `archive`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// False if the user declined the confirmation prompt.
+    pub proceeded: bool,
+    pub skipped_conflicts: usize,
+}
+
+pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outcome> {
     if let Some(p) = opts.prefer
         && !dir.allows(p)
     {
@@ -371,13 +378,27 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<()> 
         .filter(|d| d.resolution == Resolution::Skip)
         .count();
 
+    let mut outcome = Outcome {
+        proceeded: true,
+        skipped_conflicts: skipped,
+    };
+
     if plan.is_empty() {
         state::save_base(root, &next_base(&old, &report, &[]))?;
         println!("Nothing to transfer.");
         if skipped > 0 {
             eprintln!("{}", skip_note(skipped));
         }
-        return Ok(());
+        return Ok(outcome);
+    }
+
+    let writes_remote = !plan.push.is_empty() || plan.copies.iter().any(|c| c.side == Side::Remote);
+    if report.remote.read_only && writes_remote {
+        bail!(
+            "the remote {} is read-only (sealed by `projsync archive --read-only`?); \
+             pull still works. To change it, run `chmod -R u+w` on it first.",
+            cfg.remote
+        );
     }
 
     print!("{}", render_plan(&plan));
@@ -386,7 +407,8 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<()> 
     }
     if !opts.yes && !confirm("Proceed?")? {
         println!("Aborted; nothing transferred.");
-        return Ok(());
+        outcome.proceeded = false;
+        return Ok(outcome);
     }
 
     // Conflict copies first: they must exist before anything is overwritten.
@@ -410,7 +432,7 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<()> 
         plan.pull.len(),
         plan.copies.len()
     );
-    Ok(())
+    Ok(outcome)
 }
 
 fn skip_note(n: usize) -> String {
@@ -571,13 +593,6 @@ pub fn next_base(old: &Base, report: &Report, applied: &[&Transfer]) -> Base {
     }
 }
 
-fn remote_root(cfg: &Config) -> Result<Remote> {
-    Ok(match Remote::parse(&cfg.remote)? {
-        Remote::Local(p) => Remote::Local(git::resolve_root(&p)?),
-        r => r,
-    })
-}
-
 /// Make conflict copies (`cp -p`, never overwriting) on the side they belong to.
 fn make_copies(root: &Path, cfg: &Config, copies: &[ConflictCopy]) -> Result<()> {
     if copies.is_empty() {
@@ -590,35 +605,19 @@ fn make_copies(root: &Path, cfg: &Config, copies: &[ConflictCopy]) -> Result<()>
     if remote.is_empty() {
         return Ok(());
     }
-    match remote_root(cfg)? {
-        Remote::Local(r) => {
-            for c in remote {
-                copy_local(&r, &c.from, &c.to)?;
-            }
-        }
-        Remote::Ssh { host, path } => {
-            let mut script = format!("set -e\ncd {}\n", shell_quote(&path));
-            for c in remote {
-                let (from, to) = (shell_quote(&c.from), shell_quote(&c.to));
-                script += &format!(
-                    "if [ -e {to} ] || [ -L {to} ]; then echo \"projsync: \"{to}\" already exists\" >&2; exit 3; fi\ncp -p -- {from} {to}\n"
-                );
-            }
-            let mut child = Command::new("ssh")
-                .args(ssh_opts())
-                .arg(&host)
-                .arg("sh -s")
-                .stdin(Stdio::piped())
-                .spawn()
-                .context("running ssh")?;
-            child.stdin.take().unwrap().write_all(script.as_bytes())?;
-            let st = child.wait()?;
-            if !st.success() {
-                bail!("making conflict copies on {host} failed ({st}); nothing was transferred");
-            }
-        }
+    // The same sh script runs over ssh or, for a local-path remote, locally.
+    let mut script = String::new();
+    for c in remote {
+        let (from, to) = (shell_quote(&c.from), shell_quote(&c.to));
+        script += &format!(
+            "if [ -e {to} ] || [ -L {to} ]; then echo \"projsync: \"{to}\" already exists\" >&2; exit 3; fi\ncp -p -- {from} {to}\n"
+        );
     }
-    Ok(())
+    remote::run_script(
+        &remote::resolve(&cfg.remote)?,
+        &script,
+        "making conflict copies (nothing was transferred)",
+    )
 }
 
 fn copy_local(root: &Path, from: &str, to: &str) -> Result<()> {
@@ -655,7 +654,7 @@ fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) 
     if progress {
         cmd.arg("--progress");
     }
-    let other = match remote_root(cfg)? {
+    let other = match remote::resolve(&cfg.remote)? {
         Remote::Local(p) => format!("{}/", p.display()),
         Remote::Ssh { host, path } => {
             cmd.arg("-e").arg(format!("ssh {}", ssh_opts().join(" ")));
@@ -707,6 +706,7 @@ mod tests {
             git: GitState::default(),
             files: 0,
             bytes: 0,
+            read_only: false,
             skipped: skipped
                 .iter()
                 .map(|p| Skipped {

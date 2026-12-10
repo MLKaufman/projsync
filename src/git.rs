@@ -104,6 +104,9 @@ pub struct GitState {
     pub dirty: bool,
     /// Untracked files not covered by .gitignore.
     pub untracked: Vec<String>,
+    /// URL of the `origin` remote.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 pub fn state(root: &Path) -> Result<GitState> {
@@ -117,5 +120,6 @@ pub fn state(root: &Path) -> Result<GitState> {
         upstream: opt(root, &["rev-parse", "--verify", "-q", "@{upstream}"])?,
         dirty: !porcelain.is_empty(),
         untracked: untracked_unignored(root)?,
+        origin: opt(root, &["remote", "get-url", "origin"])?,
     })
 }

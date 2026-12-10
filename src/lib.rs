@@ -1,6 +1,7 @@
 //! projsync: mirror git-ignored project data between a local clone and an
 //! HPC clone of the same git repository. Never touches `.git` or tracked files.
 
+pub mod archive;
 pub mod config;
 pub mod diff;
 pub mod git;

@@ -38,17 +38,56 @@ impl Config {
         })
     }
 
+    /// `.projsync.toml`, with `.projsync/config.toml` (this clone only,
+    /// git-ignored) overriding `remote` / `remote_bin` if present.
     pub fn load_optional(root: &Path) -> Result<Option<Self>> {
         let path = root.join(CONFIG_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let cfg: Config =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        Remote::parse(&cfg.remote).with_context(|| format!("in {}", path.display()))?;
-        Ok(Some(cfg))
+        let mut cfg: Option<Config> = read_toml(&path)?;
+        let local_path = root.join(STATE_DIR).join(LOCAL_CONFIG_FILE);
+        if let Some(o) = read_toml::<LocalOverride>(&local_path)? {
+            match (&mut cfg, o.remote) {
+                (Some(c), remote) => {
+                    if let Some(r) = remote {
+                        c.remote = r;
+                    }
+                    if let Some(b) = o.remote_bin {
+                        c.remote_bin = b;
+                    }
+                }
+                (None, Some(remote)) => {
+                    cfg = Some(Config {
+                        remote,
+                        exclude: Vec::new(),
+                        remote_bin: o.remote_bin.unwrap_or_else(default_remote_bin),
+                    })
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some(c) = &cfg {
+            Remote::parse(&c.remote).with_context(|| format!("remote in {}", path.display()))?;
+        }
+        Ok(cfg)
+    }
+}
+
+/// Per-clone override file inside STATE_DIR.
+pub const LOCAL_CONFIG_FILE: &str = "config.toml";
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalOverride {
+    pub remote: Option<String>,
+    pub remote_bin: Option<String>,
+}
+
+fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(
+            toml::from_str(&t).with_context(|| format!("parsing {}", path.display()))?,
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
@@ -136,6 +175,28 @@ mod tests {
         assert!(Remote::parse("host:/a b").is_err());
         assert!(Remote::parse("host:~/x").is_err());
         assert!(Remote::parse("").is_err());
+    }
+
+    #[test]
+    fn local_override() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        assert!(Config::load_optional(r).unwrap().is_none());
+        fs::create_dir(r.join(STATE_DIR)).unwrap();
+        fs::write(
+            r.join(STATE_DIR).join(LOCAL_CONFIG_FILE),
+            "remote = \"h:/new\"\n",
+        )
+        .unwrap();
+        let c = Config::load(r).unwrap();
+        assert_eq!((c.remote.as_str(), c.exclude.len()), ("h:/new", 0));
+        fs::write(
+            r.join(CONFIG_FILE),
+            "remote = \"h:/old\"\nexclude = [\"w/**\"]\n",
+        )
+        .unwrap();
+        let c = Config::load(r).unwrap();
+        assert_eq!((c.remote.as_str(), c.exclude.len()), ("h:/new", 1));
     }
 
     #[test]

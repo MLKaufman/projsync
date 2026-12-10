@@ -21,6 +21,7 @@ pub struct Side {
     pub files: usize,
     pub bytes: u64,
     pub skipped: Vec<Skipped>,
+    pub read_only: bool,
 }
 
 impl Side {
@@ -31,6 +32,7 @@ impl Side {
             files: m.files.len(),
             git: m.git,
             skipped: m.skipped,
+            read_only: m.read_only,
         }
     }
 }
@@ -63,8 +65,8 @@ impl Report {
 pub fn compute(root: &Path, cfg: &Config) -> Result<Report> {
     // Remote (ssh, maybe Duo) and local hashing run concurrently.
     let (local, remote) = std::thread::scope(|s| {
-        let r = s.spawn(|| remote::fetch_manifest(cfg));
-        let l = remote::local_manifest(root);
+        let r = s.spawn(|| remote::fetch_manifest(cfg, false));
+        let l = remote::local_manifest(root, false);
         (l, r.join().expect("remote manifest thread panicked"))
     });
     let (local, remote) = (local?, remote?);

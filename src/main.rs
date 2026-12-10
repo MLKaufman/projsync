@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use projsync::{
+    archive,
     config::{CONFIG_FILE, Config, Remote, STATE_DIR},
     git, remote, status,
     sync::{self, Direction, Side},
@@ -41,15 +42,34 @@ enum Cmd {
     Pull(TransferArgs),
     /// Push and pull
     Sync(TransferArgs),
-    /// Sync, then seal the remote copy with MANIFEST.blake3 (milestone 4)
-    Archive,
-    /// Clone a project from the HPC and pull its data (milestone 4)
-    Restore { remote: String, dir: PathBuf },
+    /// Sync, verify the remote copy byte for byte, write MANIFEST.blake3 there
+    Archive {
+        #[command(flatten)]
+        transfer: TransferArgs,
+        /// Make the remote copy read-only (chmod -R a-w) when done
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Clone the project an archive came from, then pull its data
+    Restore {
+        /// The archived clone, e.g. alpine-dtn:/pl/active/lab/proj-x
+        remote: String,
+        /// New directory to clone into
+        dir: PathBuf,
+        /// Command that runs projsync on the remote
+        #[arg(long, default_value = "projsync")]
+        remote_bin: String,
+        #[command(flatten)]
+        transfer: TransferArgs,
+    },
     /// Print the manifest of git-ignored files in a clone (run over ssh by status/sync)
     Manifest {
         /// Output JSON
         #[arg(long)]
         json: bool,
+        /// Re-read every file instead of trusting the hash cache
+        #[arg(long)]
+        rehash: bool,
         /// Top of the clone
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -108,8 +128,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Manifest { json, path } => {
-            let m = remote::local_manifest(&path)?;
+        Cmd::Manifest { json, rehash, path } => {
+            let m = remote::local_manifest(&path, rehash)?;
             if json {
                 serde_json::to_writer(std::io::stdout().lock(), &m)?;
                 println!();
@@ -127,14 +147,35 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Push(a) => transfer(Direction::Push, a),
         Cmd::Pull(a) => transfer(Direction::Pull, a),
         Cmd::Sync(a) => transfer(Direction::Both, a),
-        Cmd::Archive | Cmd::Restore { .. } => bail!("not implemented yet (milestone 4)"),
+        Cmd::Archive {
+            transfer,
+            read_only,
+        } => {
+            let root = here()?;
+            let cfg = Config::load(&root)?;
+            let opts = archive::ArchiveOpts {
+                sync: sync_opts(transfer),
+                read_only,
+            };
+            archive::archive(&root, &cfg, opts)
+        }
+        Cmd::Restore {
+            remote,
+            dir,
+            remote_bin,
+            transfer,
+        } => archive::restore(&remote, &dir, &remote_bin, sync_opts(transfer)),
     }
 }
 
 fn transfer(dir: Direction, a: TransferArgs) -> Result<()> {
     let root = here()?;
     let cfg = Config::load(&root)?;
-    let opts = sync::Opts {
+    sync::run(&root, &cfg, dir, sync_opts(a)).map(|_| ())
+}
+
+fn sync_opts(a: TransferArgs) -> sync::Opts {
+    sync::Opts {
         yes: a.yes,
         progress: a.progress,
         prefer: a.prefer.map(|p| match p {
@@ -142,8 +183,7 @@ fn transfer(dir: Direction, a: TransferArgs) -> Result<()> {
             PreferArg::Remote => Side::Remote,
         }),
         keep_both: a.keep_both,
-    };
-    sync::run(&root, &cfg, dir, opts)
+    }
 }
 
 fn init(remote: &str, force: bool) -> Result<()> {

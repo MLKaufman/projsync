@@ -1,4 +1,4 @@
-//! Getting the other side's manifest: over ssh, or in-process for a local path.
+//! Talking to the other clone: over ssh, or in-process for a local path.
 
 use crate::{
     config::{Config, Remote},
@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
+    io::Write,
     path::Path,
     process::{Command, Stdio},
 };
@@ -25,22 +26,40 @@ pub fn ssh_opts() -> [&'static str; 6] {
     ]
 }
 
-/// Manifest of the clone at `root`, using that clone's own .projsync.toml excludes.
-pub fn local_manifest(root: &Path) -> Result<Manifest> {
+/// The remote with a local path resolved to its canonical repo root.
+pub fn resolve(remote: &str) -> Result<Remote> {
+    Ok(match Remote::parse(remote)? {
+        Remote::Local(p) => Remote::Local(git::resolve_root(&p)?),
+        r => r,
+    })
+}
+
+/// Manifest of the clone at `root`, using that clone's own .projsync.toml
+/// excludes. `rehash` ignores the hash cache and reads every file.
+pub fn local_manifest(root: &Path, rehash: bool) -> Result<Manifest> {
     let root = git::resolve_root(root)?;
     let patterns = Config::load_optional(&root)?
         .map(|c| c.exclude)
         .unwrap_or_default();
-    manifest::build(&root, &Excludes::new(&patterns)?)
+    manifest::build(&root, &Excludes::new(&patterns)?, !rehash)
 }
 
-pub fn fetch_manifest(cfg: &Config) -> Result<Manifest> {
-    let m = match Remote::parse(&cfg.remote)? {
-        Remote::Local(p) => local_manifest(&p)
+pub fn fetch_manifest(cfg: &Config, rehash: bool) -> Result<Manifest> {
+    manifest_of(&cfg.remote, &cfg.remote_bin, rehash)
+}
+
+/// Manifest of any clone given as `host:path` or a local path.
+pub fn manifest_of(remote: &str, remote_bin: &str, rehash: bool) -> Result<Manifest> {
+    let m = match Remote::parse(remote)? {
+        Remote::Local(p) => local_manifest(&p, rehash)
             .with_context(|| format!("building manifest of remote {}", p.display()))?,
         Remote::Ssh { host, path } => {
             // remote_bin is left unquoted on purpose so `~/bin/projsync` expands.
-            let cmd = format!("{} manifest --json {}", cfg.remote_bin, shell_quote(&path));
+            let cmd = format!(
+                "{remote_bin} manifest --json{} {}",
+                if rehash { " --rehash" } else { "" },
+                shell_quote(&path)
+            );
             let out = Command::new("ssh")
                 .args(ssh_opts())
                 .arg(&host)
@@ -68,4 +87,62 @@ pub fn fetch_manifest(cfg: &Config) -> Result<Manifest> {
         );
     }
     Ok(m)
+}
+
+/// Run a POSIX sh script with the remote clone root as working directory.
+pub fn run_script(remote: &Remote, script: &str, what: &str) -> Result<()> {
+    let full = match remote {
+        Remote::Local(p) => format!("set -e\ncd {}\n{script}", shell_quote(&p.to_string_lossy())),
+        Remote::Ssh { path, .. } => format!("set -e\ncd {}\n{script}", shell_quote(path)),
+    };
+    let mut cmd = match remote {
+        Remote::Local(_) => {
+            let mut c = Command::new("sh");
+            c.arg("-s");
+            c
+        }
+        Remote::Ssh { host, .. } => {
+            let mut c = Command::new("ssh");
+            c.args(ssh_opts()).arg(host).arg("sh -s");
+            c
+        }
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("{what}: starting shell"))?;
+    child.stdin.take().unwrap().write_all(full.as_bytes())?;
+    let st = child.wait()?;
+    if !st.success() {
+        bail!("{what} on {remote} failed ({st})");
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `rel` under the remote root (via temp file + rename).
+pub fn write_file(remote: &Remote, rel: &str, bytes: &[u8]) -> Result<()> {
+    match remote {
+        Remote::Local(p) => crate::state::write_atomic(&p.join(rel), bytes),
+        Remote::Ssh { host, path } => {
+            let dst = format!("{}/{}", path.trim_end_matches('/'), rel);
+            let cmd = format!(
+                "cat > {tmp} && mv -f {tmp} {dst}",
+                tmp = shell_quote(&format!("{dst}.tmp")),
+                dst = shell_quote(&dst)
+            );
+            let mut child = Command::new("ssh")
+                .args(ssh_opts())
+                .arg(host)
+                .arg(cmd)
+                .stdin(Stdio::piped())
+                .spawn()
+                .context("running ssh")?;
+            child.stdin.take().unwrap().write_all(bytes)?;
+            let st = child.wait()?;
+            if !st.success() {
+                bail!("writing {rel} on {host} failed ({st})");
+            }
+            Ok(())
+        }
+    }
 }

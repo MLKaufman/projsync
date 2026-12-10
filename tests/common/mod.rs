@@ -115,3 +115,13 @@ pub fn actions(v: &Value) -> Vec<(String, String)> {
 pub fn s(a: &str, b: &str) -> (String, String) {
     (a.into(), b.into())
 }
+
+impl Drop for Fixture {
+    /// Archive tests seal directories read-only; unseal so the temp dir can be removed.
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(self._tmp.path())
+            .status();
+    }
+}

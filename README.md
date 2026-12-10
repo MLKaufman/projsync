@@ -1,0 +1,99 @@
+# projsync
+
+Mirror git-**ignored** project data (processed data, results) between a local
+clone and an HPC clone of the same git repository, and archive/restore whole
+projects on the HPC. Git syncs tracked files; projsync never touches `.git` or
+tracked files.
+
+## Setup
+
+1. Install `projsync` on both machines. On the HPC it is run over
+   non-interactive ssh, so either put it on that PATH or set `remote_bin`.
+2. In your local clone:
+   ```bash
+   projsync init alpine-dtn:/pl/active/lab/proj-x
+   git add .projsync.toml .gitignore && git commit -m "projsync config" && git push
+   ```
+   Use an ssh alias for the **data transfer node**, not a login node, and
+   project/persistent storage, never scratch.
+3. Clone the repo on the HPC at that path (or `git pull` there).
+
+`.projsync.toml` (committed):
+
+```toml
+remote = "alpine-dtn:/pl/active/lab/proj-x"
+exclude = ["work/**", ".nextflow*", ".snakemake/**", "renv/library/**"]
+# remote_bin = "~/bin/projsync"
+```
+
+Exclude patterns are relative to the repo root; a pattern without `/` matches
+at any depth, like in `.gitignore`. Excluding a directory excludes everything
+in it. A clone can override `remote`/`remote_bin` for itself in
+`.projsync/config.toml` (git-ignored; `restore` writes this when needed).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `status [--json] [-v]` | Read-only: what push/pull would do, conflicts, git problems, untracked-but-not-ignored files (synced by nobody). |
+| `push` / `pull` / `sync` | Copy one-sided changes with rsync. Shows the plan and asks first (`--yes` skips). `--progress` for rsync progress. |
+| `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
+| `restore <remote> <dir>` | `git clone` the repo the archive came from (its `origin`), then `pull` the data. Works on read-only archives. |
+| `manifest [--json] [--rehash] [path]` | List ignored files with hashes (what status runs over ssh). |
+
+### Before every transfer
+
+Both clones must be clean (no uncommitted changes to tracked files), each at
+its upstream, and both at the same commit. Otherwise projsync refuses and says
+what to fix with git.
+
+### Conflicts
+
+A file changed differently on both sides since the last sync:
+
+- no flag, at a terminal: asked per file — `l`ocal, `r`emote, `b`oth, `s`kip
+  (a capital letter applies to all remaining);
+- `--prefer local|remote`: that version overwrites the other;
+- `--keep-both`: the loser is kept as `name.conflict-<host>.ext` (winner:
+  `--prefer`, else local for push, remote for pull, the newer one for sync);
+- `--yes` without a flag: skipped.
+
+`push` never writes locally and `pull` never writes to the remote.
+
+### Deletions
+
+Deleting a file on one side is **not** propagated; `status` lists it as
+"deleted locally/on remote". The archive only grows.
+
+## How it works
+
+- Candidates: `git ls-files --others --ignored --exclude-standard`, minus
+  excludes, `.projsync/` and `MANIFEST.blake3`. Symlinks are skipped (listed).
+- Each side keeps a blake3 hash cache (`.projsync/hashcache.json`); a file is
+  re-read only if its size or mtime changed. `archive` ignores the cache.
+- The last synced state is `.projsync/base.json` in the local clone; local vs
+  remote vs base decides push / pull / conflict. It is updated only after
+  rsync succeeds.
+- Transfers: `rsync -t --partial --files-from` over one shared ssh connection
+  (ControlMaster), so Duo is answered once per 30 minutes.
+- Remote paths must be plain (no spaces or shell characters): macOS's
+  built-in rsync has no `--protect-args`.
+
+## Verifying an archive later
+
+```bash
+ssh alpine-dtn 'cd /pl/active/lab/proj-x && b3sum --check MANIFEST.blake3'
+```
+
+or `projsync manifest --rehash /pl/active/lab/proj-x` on the HPC.
+`MANIFEST.blake3` covers the git-ignored data; tracked files are covered by
+git itself (`git fsck`). To change a read-only archive: `chmod -R u+w` on it.
+
+## Development
+
+```bash
+cargo test
+```
+
+Tests build a bare origin plus two clones in a temp dir, with the "remote"
+given as a local path, so they need git and rsync but no ssh.
