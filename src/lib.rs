@@ -8,4 +8,5 @@ pub mod manifest;
 pub mod remote;
 pub mod state;
 pub mod status;
+pub mod sync;
 pub mod util;

@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use projsync::{
     config::{CONFIG_FILE, Config, Remote, STATE_DIR},
     git, remote, status,
+    sync::{self, Direction},
     util::human_size,
 };
 use std::{fs, path::PathBuf};
@@ -34,12 +35,12 @@ enum Cmd {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Copy local changes to the remote (milestone 2)
-    Push,
-    /// Copy remote changes here (milestone 2)
-    Pull,
-    /// Push and pull (milestone 2)
-    Sync,
+    /// Copy files changed or added locally to the remote
+    Push(TransferArgs),
+    /// Copy files changed or added on the remote to here
+    Pull(TransferArgs),
+    /// Push and pull
+    Sync(TransferArgs),
     /// Sync, then seal the remote copy with MANIFEST.blake3 (milestone 4)
     Archive,
     /// Clone a project from the HPC and pull its data (milestone 4)
@@ -53,6 +54,16 @@ enum Cmd {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+}
+
+#[derive(clap::Args)]
+struct TransferArgs {
+    /// Don't ask for confirmation
+    #[arg(short, long)]
+    yes: bool,
+    /// Show per-file rsync progress
+    #[arg(long)]
+    progress: bool,
 }
 
 fn main() {
@@ -98,9 +109,21 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Push | Cmd::Pull | Cmd::Sync => bail!("not implemented yet (milestone 2)"),
+        Cmd::Push(a) => transfer(Direction::Push, a),
+        Cmd::Pull(a) => transfer(Direction::Pull, a),
+        Cmd::Sync(a) => transfer(Direction::Both, a),
         Cmd::Archive | Cmd::Restore { .. } => bail!("not implemented yet (milestone 4)"),
     }
+}
+
+fn transfer(dir: Direction, a: TransferArgs) -> Result<()> {
+    let root = here()?;
+    let cfg = Config::load(&root)?;
+    let opts = sync::Opts {
+        yes: a.yes,
+        progress: a.progress,
+    };
+    sync::run(&root, &cfg, dir, opts)
 }
 
 fn init(remote: &str, force: bool) -> Result<()> {

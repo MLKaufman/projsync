@@ -1,0 +1,141 @@
+//! End-to-end tests of push / pull / sync (see common/ for the fixture).
+
+mod common;
+
+use common::{Fixture, actions, s, write};
+use std::{fs, os::unix::fs::MetadataExt};
+
+fn ok(f: &Fixture, args: &[&str]) -> String {
+    let out = f.projsync(&f.local, args);
+    assert!(
+        out.status.success(),
+        "{args:?} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn read(root: &std::path::Path, rel: &str) -> String {
+    fs::read_to_string(root.join(rel)).unwrap()
+}
+
+#[test]
+fn push_copies_local_changes_only() {
+    let f = Fixture::new();
+    write(&f.local, "data/sub dir/a b.txt", "local");
+    write(&f.local, "data/work/x", "excluded");
+    write(&f.local, "data/x.tmp", "excluded");
+    write(&f.remote, "results/r.csv", "remote");
+
+    let out = ok(&f, &["push", "--yes"]);
+    assert!(out.contains("Done: pushed 1 file(s), pulled 0 file(s)"), "{out}");
+    assert_eq!(read(&f.remote, "data/sub dir/a b.txt"), "local");
+    assert!(!f.remote.join("data/work/x").exists());
+    assert!(!f.remote.join("data/x.tmp").exists());
+    assert!(!f.local.join("results/r.csv").exists(), "push must not pull");
+
+    // mtime preserved (rsync -t), to the second.
+    let m = |p: &std::path::Path| fs::metadata(p.join("data/sub dir/a b.txt")).unwrap().mtime();
+    assert_eq!(m(&f.local), m(&f.remote));
+
+    assert_eq!(
+        actions(&f.status()),
+        vec![s("data/sub dir/a b.txt", "in_sync"), s("results/r.csv", "pull")]
+    );
+}
+
+#[test]
+fn sync_both_ways_then_follow_up_changes_use_base() {
+    let f = Fixture::new();
+    write(&f.local, "data/l.txt", "l");
+    write(&f.remote, "results/r.csv", "r");
+    write(&f.local, "data/same.txt", "same");
+    write(&f.remote, "data/same.txt", "same");
+    write(&f.local, "data/c.txt", "local c");
+    write(&f.remote, "data/c.txt", "remote c!");
+
+    let out = f.projsync(&f.local, &["sync", "--yes"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 conflict(s) will be skipped"));
+    assert_eq!(read(&f.remote, "data/l.txt"), "l");
+    assert_eq!(read(&f.local, "results/r.csv"), "r");
+    assert_eq!(read(&f.local, "data/c.txt"), "local c", "conflict left alone");
+    assert_eq!(read(&f.remote, "data/c.txt"), "remote c!");
+
+    let base = projsync::state::load_base(&f.local).unwrap();
+    let keys: Vec<&str> = base.files.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["data/l.txt", "data/same.txt", "results/r.csv"]);
+
+    // Now one-sided edits have a clear direction, and deletions are not propagated.
+    write(&f.remote, "results/r.csv", "r v2");
+    write(&f.local, "data/same.txt", "same v2");
+    fs::remove_file(f.local.join("data/l.txt")).unwrap();
+    assert_eq!(
+        actions(&f.status()),
+        vec![
+            s("data/c.txt", "conflict"),
+            s("data/l.txt", "deleted_locally"),
+            s("data/same.txt", "push"),
+            s("results/r.csv", "pull"),
+        ]
+    );
+    ok(&f, &["sync", "--yes"]);
+    assert_eq!(read(&f.local, "results/r.csv"), "r v2");
+    assert_eq!(read(&f.remote, "data/same.txt"), "same v2");
+    assert_eq!(read(&f.remote, "data/l.txt"), "l", "deletion not propagated");
+    assert_eq!(
+        actions(&f.status()),
+        vec![
+            s("data/c.txt", "conflict"),
+            s("data/l.txt", "deleted_locally"),
+            s("data/same.txt", "in_sync"),
+            s("results/r.csv", "in_sync"),
+        ]
+    );
+}
+
+#[test]
+fn pull_only_pulls() {
+    let f = Fixture::new();
+    write(&f.local, "data/l.txt", "l");
+    write(&f.remote, "results/r.csv", "r");
+    let out = ok(&f, &["pull", "-y"]);
+    assert!(out.contains("pulled 1 file(s)"), "{out}");
+    assert!(!f.remote.join("data/l.txt").exists());
+    assert_eq!(read(&f.local, "results/r.csv"), "r");
+}
+
+#[test]
+fn nothing_to_do_records_base() {
+    let f = Fixture::new();
+    write(&f.local, "data/a", "a");
+    write(&f.remote, "data/a", "a");
+    let out = ok(&f, &["sync"]); // no --yes needed: nothing to confirm
+    assert!(out.contains("Nothing to transfer"), "{out}");
+    assert!(projsync::state::load_base(&f.local).unwrap().files.contains_key("data/a"));
+}
+
+#[test]
+fn refuses_when_git_not_in_sync() {
+    let f = Fixture::new();
+    write(&f.local, "data/a", "a");
+    write(&f.remote, "README.md", "dirty\n");
+    let out = f.projsync(&f.local, &["push", "--yes"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("refusing to transfer"), "{err}");
+    assert!(err.contains("remote: tracked files have uncommitted changes"), "{err}");
+    assert!(!f.remote.join("data/a").exists());
+}
+
+#[test]
+fn asks_for_confirmation_without_yes() {
+    let f = Fixture::new();
+    write(&f.local, "data/a", "a");
+    let out = f.projsync(&f.local, &["push"]); // stdin is /dev/null, not a tty
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --yes"));
+    assert!(!f.remote.join("data/a").exists());
+    assert!(!projsync::state::base_path(&f.local).exists());
+}

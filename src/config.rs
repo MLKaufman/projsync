@@ -74,6 +74,17 @@ impl Remote {
                 if path.is_empty() {
                     bail!("remote {s:?} has no path after `{host}:`");
                 }
+                // The path goes through the remote shell (ssh, and rsync clients
+                // without --protect-args such as macOS openrsync), so keep it plain.
+                if !path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-+=:@%,".contains(&b))
+                {
+                    bail!(
+                        "remote path {path:?} contains spaces or shell special characters; \
+                         use a plain absolute path (or one relative to your home directory)"
+                    );
+                }
                 Ok(Remote::Ssh {
                     host: host.into(),
                     path: path.into(),
@@ -122,6 +133,8 @@ mod tests {
             Remote::Local("rel/dir".into())
         );
         assert!(Remote::parse("host:").is_err());
+        assert!(Remote::parse("host:/a b").is_err());
+        assert!(Remote::parse("host:~/x").is_err());
         assert!(Remote::parse("").is_err());
     }
 

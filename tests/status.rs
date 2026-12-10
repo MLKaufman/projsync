@@ -1,102 +1,14 @@
-//! End-to-end: a bare origin plus two clones ("local" and "remote"), with the
-//! remote given as a plain path so no ssh is needed.
+//! End-to-end tests of `projsync status` (see common/ for the fixture).
 
+mod common;
+
+use common::{Fixture, actions, s, write};
 use projsync::{
     manifest::hash_file,
     state::{Base, BaseEntry, save_base},
 };
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
-
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    home: PathBuf,
-    local: PathBuf,
-    remote: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let t = tmp.path().canonicalize().unwrap();
-        let home = t.join("home");
-        fs::create_dir(&home).unwrap();
-        let (origin, local, remote) = (t.join("origin.git"), t.join("local"), t.join("remote"));
-        let f = Fixture { _tmp: tmp, home, local: local.clone(), remote: remote.clone() };
-
-        f.git(&t, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
-        f.git(&t, &["init", "-q", "-b", "main", "local"]);
-        fs::write(local.join(".gitignore"), "data/\nresults/\n.projsync/\n").unwrap();
-        fs::write(
-            local.join(".projsync.toml"),
-            format!(
-                "remote = {:?}\nexclude = [\"data/work/**\", \"*.tmp\"]\n",
-                remote.display().to_string()
-            ),
-        )
-        .unwrap();
-        fs::write(local.join("README.md"), "tracked\n").unwrap();
-        f.git(&local, &["add", "-A"]);
-        f.git(&local, &["commit", "-q", "-m", "init"]);
-        f.git(&local, &["remote", "add", "origin", origin.to_str().unwrap()]);
-        f.git(&local, &["push", "-q", "-u", "origin", "main"]);
-        f.git(&t, &["clone", "-q", origin.to_str().unwrap(), "remote"]);
-        f
-    }
-
-    fn envs(&self, c: &mut Command) {
-        c.env("HOME", &self.home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com");
-    }
-
-    fn git(&self, cwd: &Path, args: &[&str]) {
-        let mut c = Command::new("git");
-        c.args(args).current_dir(cwd);
-        self.envs(&mut c);
-        let out = c.output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn projsync(&self, cwd: &Path, args: &[&str]) -> Output {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_projsync"));
-        c.args(args).current_dir(cwd);
-        self.envs(&mut c);
-        c.output().unwrap()
-    }
-
-    fn status(&self) -> Value {
-        let out = self.projsync(&self.local, &["status", "--json"]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice(&out.stdout).unwrap()
-    }
-}
-
-fn write(root: &Path, rel: &str, content: &str) {
-    let p = root.join(rel);
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, content).unwrap();
-}
-
-fn actions(v: &Value) -> Vec<(String, String)> {
-    v["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| (i["path"].as_str().unwrap().into(), i["action"].as_str().unwrap().into()))
-        .collect()
-}
-
-fn s(a: &str, b: &str) -> (String, String) {
-    (a.into(), b.into())
-}
+use std::{fs, path::Path};
 
 #[test]
 fn classifies_without_base() {
@@ -223,12 +135,13 @@ fn init_writes_config_and_gitignore() {
     f.git(&dir, &["init", "-q"]);
     fs::write(dir.join(".gitignore"), "data/").unwrap(); // no trailing newline
 
-    let out = f.projsync(&dir, &["init", "alpine:/pl/active/lab/proj x"]);
+    let out = f.projsync(&dir, &["init", "alpine:/pl/active/lab/proj-x"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let cfg = projsync::config::Config::load(&dir).unwrap();
-    assert_eq!(cfg.remote, "alpine:/pl/active/lab/proj x");
+    assert_eq!(cfg.remote, "alpine:/pl/active/lab/proj-x");
     assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "data/\n.projsync/\n");
 
     assert!(!f.projsync(&dir, &["init", "alpine:/x"]).status.success());
+    assert!(!f.projsync(&dir, &["init", "--force", "alpine:/a b"]).status.success());
     assert!(f.projsync(&dir, &["init", "--force", "alpine:/x"]).status.success());
 }
