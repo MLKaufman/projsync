@@ -1,0 +1,139 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+/// Committed per-repo config file.
+pub const CONFIG_FILE: &str = ".projsync.toml";
+/// Git-ignored per-clone state directory (base manifest, hash cache).
+pub const STATE_DIR: &str = ".projsync";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// `host:/abs/path` of the other clone (or a plain local path, mainly for tests).
+    pub remote: String,
+    /// Glob patterns (relative to the repo root) that are never synced.
+    /// A pattern without `/` matches at any depth, like in .gitignore.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Command used to run projsync on the remote side.
+    #[serde(default = "default_remote_bin")]
+    pub remote_bin: String,
+}
+
+fn default_remote_bin() -> String {
+    "projsync".into()
+}
+
+impl Config {
+    pub fn load(root: &Path) -> Result<Self> {
+        Self::load_optional(root)?.with_context(|| {
+            format!(
+                "no {CONFIG_FILE} in {} (run `projsync init <remote>`)",
+                root.display()
+            )
+        })
+    }
+
+    pub fn load_optional(root: &Path) -> Result<Option<Self>> {
+        let path = root.join(CONFIG_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Remote::parse(&cfg.remote).with_context(|| format!("in {}", path.display()))?;
+        Ok(Some(cfg))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remote {
+    Ssh { host: String, path: String },
+    Local(PathBuf),
+}
+
+impl Remote {
+    /// `host:path` → Ssh (rsync/scp convention); anything starting with `/`, `.`
+    /// or `~`, or without a `host:` prefix, is a local path.
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            bail!("remote is empty");
+        }
+        if s.starts_with(['/', '.', '~']) {
+            return Ok(Remote::Local(PathBuf::from(s)));
+        }
+        match s.split_once(':') {
+            Some((host, path)) if !host.is_empty() && !host.contains('/') => {
+                if path.is_empty() {
+                    bail!("remote {s:?} has no path after `{host}:`");
+                }
+                Ok(Remote::Ssh {
+                    host: host.into(),
+                    path: path.into(),
+                })
+            }
+            _ => Ok(Remote::Local(PathBuf::from(s))),
+        }
+    }
+}
+
+impl std::fmt::Display for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Remote::Ssh { host, path } => write!(f, "{host}:{path}"),
+            Remote::Local(p) => write!(f, "{}", p.display()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_remote() {
+        assert_eq!(
+            Remote::parse("alpine:/pl/active/x").unwrap(),
+            Remote::Ssh {
+                host: "alpine".into(),
+                path: "/pl/active/x".into()
+            }
+        );
+        assert_eq!(
+            Remote::parse("me@dtn.example.org:proj").unwrap(),
+            Remote::Ssh {
+                host: "me@dtn.example.org".into(),
+                path: "proj".into()
+            }
+        );
+        assert_eq!(
+            Remote::parse("/tmp/a:b").unwrap(),
+            Remote::Local("/tmp/a:b".into())
+        );
+        assert_eq!(
+            Remote::parse("rel/dir").unwrap(),
+            Remote::Local("rel/dir".into())
+        );
+        assert!(Remote::parse("host:").is_err());
+        assert!(Remote::parse("").is_err());
+    }
+
+    #[test]
+    fn parse_config() {
+        let c: Config = toml::from_str(
+            r#"remote = "alpine:/pl/active/smith/proj-x"
+               exclude = ["work/**", ".nextflow*"]"#,
+        )
+        .unwrap();
+        assert_eq!(c.exclude.len(), 2);
+        assert_eq!(c.remote_bin, "projsync");
+        assert!(toml::from_str::<Config>("remote = \"a:/b\"\nexlcude = []").is_err());
+    }
+}

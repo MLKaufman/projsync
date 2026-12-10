@@ -1,0 +1,143 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use projsync::{
+    config::{CONFIG_FILE, Config, Remote, STATE_DIR},
+    git, remote, status,
+    util::human_size,
+};
+use std::{fs, path::PathBuf};
+
+/// Mirror git-ignored project data between a local clone and an HPC clone.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create .projsync.toml in this repository and git-ignore .projsync/
+    Init {
+        /// Other clone, e.g. alpine-dtn:/pl/active/lab/proj-x
+        remote: String,
+        /// Overwrite an existing .projsync.toml
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what push/pull would transfer (read-only)
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+        /// Also list files that are in sync
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Copy local changes to the remote (milestone 2)
+    Push,
+    /// Copy remote changes here (milestone 2)
+    Pull,
+    /// Push and pull (milestone 2)
+    Sync,
+    /// Sync, then seal the remote copy with MANIFEST.blake3 (milestone 4)
+    Archive,
+    /// Clone a project from the HPC and pull its data (milestone 4)
+    Restore { remote: String, dir: PathBuf },
+    /// Print the manifest of git-ignored files in a clone (run over ssh by status/sync)
+    Manifest {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+        /// Top of the clone
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("projsync: error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn here() -> Result<PathBuf> {
+    git::toplevel(&std::env::current_dir()?)?
+        .canonicalize()
+        .context("resolving repository root")
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Init { remote, force } => init(&remote, force),
+        Cmd::Status { json, verbose } => {
+            let root = here()?;
+            let cfg = Config::load(&root)?;
+            let report = status::compute(&root, &cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", status::render(&report, verbose));
+            }
+            Ok(())
+        }
+        Cmd::Manifest { json, path } => {
+            let m = remote::local_manifest(&path)?;
+            if json {
+                serde_json::to_writer(std::io::stdout().lock(), &m)?;
+                println!();
+            } else {
+                for f in &m.files {
+                    println!("{}  {:>10}  {}", &f.hash[..16], human_size(f.size), f.path);
+                }
+                for s in &m.skipped {
+                    println!("{:16}  {:>10}  {} ({})", "skipped", "", s.path, s.reason);
+                }
+                println!("{} files, {}", m.files.len(), human_size(m.total_size()));
+            }
+            Ok(())
+        }
+        Cmd::Push | Cmd::Pull | Cmd::Sync => bail!("not implemented yet (milestone 2)"),
+        Cmd::Archive | Cmd::Restore { .. } => bail!("not implemented yet (milestone 4)"),
+    }
+}
+
+fn init(remote: &str, force: bool) -> Result<()> {
+    let root = here()?;
+    Remote::parse(remote)?;
+    let cfg_path = root.join(CONFIG_FILE);
+    if cfg_path.exists() && !force {
+        bail!("{} already exists (use --force to overwrite)", cfg_path.display());
+    }
+    let text = format!(
+        r#"# projsync config. Commit this file.
+# remote: <ssh host>:<path of the other clone>. Use an ssh alias for the HPC
+# data transfer node (not a login node), on project/persistent storage (not scratch).
+remote = {}
+
+# Never synced. Paths are relative to the repo root; a pattern without '/'
+# matches at any depth, like in .gitignore.
+exclude = ["work/**", ".nextflow*", ".snakemake/**", "renv/library/**"]
+
+# Command that runs projsync on the remote, if it is not on the ssh PATH:
+# remote_bin = "~/bin/projsync"
+"#,
+        toml::Value::String(remote.to_string())
+    );
+    fs::write(&cfg_path, text)?;
+    println!("wrote {}", cfg_path.display());
+
+    let gi = root.join(".gitignore");
+    let existing = fs::read_to_string(&gi).unwrap_or_default();
+    let ignored = existing.lines().map(str::trim).any(|l| {
+        matches!(l, ".projsync" | ".projsync/" | "/.projsync" | "/.projsync/")
+    });
+    if !ignored {
+        let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+        fs::write(&gi, format!("{existing}{sep}{STATE_DIR}/\n"))?;
+        println!("added {STATE_DIR}/ to .gitignore");
+    }
+    println!("next: commit .projsync.toml and .gitignore, push, pull on the remote, then `projsync status`");
+    Ok(())
+}
