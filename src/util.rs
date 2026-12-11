@@ -24,6 +24,22 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Files listed per section before "... and N more" (unless verbose).
+pub const PLAN_LIMIT: usize = 20;
+
+pub fn list_limit(verbose: bool) -> usize {
+    if verbose { usize::MAX } else { PLAN_LIMIT }
+}
+
+/// `    ... and N more (-v lists all)` if `total` exceeds `shown`.
+pub fn more_line(total: usize, shown: usize) -> String {
+    if total > shown {
+        format!("    ... and {} more (-v lists all)\n", total - shown)
+    } else {
+        String::new()
+    }
+}
+
 pub fn short(hash: &Option<String>) -> &str {
     match hash {
         Some(h) => &h[..h.len().min(8)],

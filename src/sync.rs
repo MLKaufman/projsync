@@ -17,7 +17,7 @@ use crate::{
     remote::{self, ssh_opts},
     state::{self, BASE_VERSION, Base, BaseEntry},
     status::{self, Report},
-    util::{fmt_time, human_size, shell_quote},
+    util::{fmt_time, human_size, list_limit, more_line, shell_quote},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -91,6 +91,8 @@ pub struct Opts {
     pub keep_both: bool,
     /// Apply one-sided deletions (moving files to `.projsync/trash/`).
     pub propagate_deletes: bool,
+    /// List every file in the plan instead of the first few per section.
+    pub verbose: bool,
 }
 
 /// One file to copy, with the content it will have (for the base).
@@ -434,7 +436,7 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
     }
 
     let stamp = trash_stamp();
-    print!("{}", render_plan(&plan, &stamp));
+    print!("{}", render_plan(&plan, &stamp, opts.verbose));
     if skipped > 0 {
         eprintln!("{}\n", skip_note(skipped));
     }
@@ -558,7 +560,8 @@ fn skip_note(n: usize) -> String {
     )
 }
 
-fn render_plan(plan: &Plan, stamp: &str) -> String {
+fn render_plan(plan: &Plan, stamp: &str, verbose: bool) -> String {
+    let limit = list_limit(verbose);
     let mut s = String::new();
     for (title, list) in [
         ("push (local → remote)", &plan.push),
@@ -569,9 +572,10 @@ fn render_plan(plan: &Plan, stamp: &str) -> String {
         }
         let total: u64 = list.iter().map(|t| t.entry.size).sum();
         s += &format!("{title}: {} file(s), {}\n", list.len(), human_size(total));
-        for t in list {
+        for t in list.iter().take(limit) {
             s += &format!("    {}  ({})\n", t.path, human_size(t.entry.size));
         }
+        s += &more_line(list.len(), list.len().min(limit));
         s += "\n";
     }
     for (title, list) in [
@@ -586,14 +590,15 @@ fn render_plan(plan: &Plan, stamp: &str) -> String {
             list.len(),
             trash_rel(stamp, "")
         );
-        for p in list {
+        for p in list.iter().take(limit) {
             s += &format!("    {p}\n");
         }
+        s += &more_line(list.len(), list.len().min(limit));
         s += "\n";
     }
     if !plan.decisions.is_empty() {
         s += "conflicts:\n";
-        for d in &plan.decisions {
+        for d in plan.decisions.iter().take(limit) {
             let what = match d.resolution {
                 Resolution::Skip => "skipped".to_string(),
                 Resolution::Win(w) => format!(
@@ -610,6 +615,7 @@ fn render_plan(plan: &Plan, stamp: &str) -> String {
             };
             s += &format!("    {}: {what}\n", d.path);
         }
+        s += &more_line(plan.decisions.len(), plan.decisions.len().min(limit));
         s += "\n";
     }
     s

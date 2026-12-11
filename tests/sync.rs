@@ -199,3 +199,33 @@ fn a_second_run_is_refused_while_one_holds_the_lock() {
     assert!(f.remote.join("data/a").exists());
     assert!(!lock.exists(), "released after the run");
 }
+
+#[test]
+fn long_plans_are_shortened_unless_verbose() {
+    let f = Fixture::new();
+    for i in 0..30 {
+        write(&f.local, &format!("data/f{i:02}.txt"), "x");
+    }
+    let text =
+        |args: &[&str]| String::from_utf8_lossy(&f.projsync(&f.local, args).stdout).into_owned();
+
+    let st = text(&["status"]);
+    assert!(st.contains("to push (local → remote): 30 file(s)"), "{st}");
+    assert!(
+        st.contains("data/f19.txt") && !st.contains("data/f20.txt"),
+        "{st}"
+    );
+    assert!(st.contains("... and 10 more (-v lists all)"), "{st}");
+    let st = text(&["status", "-v"]);
+    assert!(
+        st.contains("data/f29.txt") && !st.contains("more (-v"),
+        "{st}"
+    );
+
+    let out = ok(&f, &["push", "--yes"]);
+    assert!(
+        out.contains("... and 10 more") && !out.contains("data/f25.txt"),
+        "{out}"
+    );
+    assert!(out.contains("pushed 30 file(s)"), "{out}");
+}

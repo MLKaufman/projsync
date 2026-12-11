@@ -40,7 +40,8 @@ enum Cmd {
         /// Machine-readable output
         #[arg(long)]
         json: bool,
-        /// Also list files that are in sync
+        /// List every file, including those in sync (default: the first 20
+        /// per section)
         #[arg(short, long)]
         verbose: bool,
     },
@@ -114,6 +115,9 @@ struct TransferArgs {
     /// Show per-file rsync progress
     #[arg(long)]
     progress: bool,
+    /// List every file in the plan (default: the first 20 per section)
+    #[arg(short, long)]
+    verbose: bool,
     /// Resolve conflicts with this side's version (the other is overwritten
     /// unless --keep-both)
     #[arg(long, value_enum)]
@@ -256,6 +260,7 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
         }),
         keep_both: a.keep_both,
         propagate_deletes: a.propagate_deletes,
+        verbose: a.verbose,
     }
 }
 

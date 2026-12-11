@@ -6,7 +6,7 @@ use crate::{
     git::GitState,
     manifest::{Manifest, Skipped},
     remote, state,
-    util::{human_size, short},
+    util::{human_size, list_limit, more_line, short},
 };
 use anyhow::Result;
 use serde::Serialize;
@@ -202,7 +202,8 @@ pub fn render(r: &Report, verbose: bool) -> String {
         }
         any = true;
         let _ = writeln!(o, "\n{title}: {n} file(s), {}", human_size(bytes));
-        for i in r.items.iter().filter(|i| i.action == action) {
+        let limit = list_limit(verbose);
+        for i in r.items.iter().filter(|i| i.action == action).take(limit) {
             let _ = match (action, &i.local, &i.remote) {
                 (Action::Conflict, Some(l), Some(rm)) => writeln!(
                     o,
@@ -217,6 +218,7 @@ pub fn render(r: &Report, verbose: bool) -> String {
                 _ => writeln!(o, "    {}", i.path),
             };
         }
+        o += &more_line(n, n.min(limit));
     }
     if r.count(Action::DeletedLocally).0 + r.count(Action::DeletedRemotely).0 > 0 {
         let _ = writeln!(
