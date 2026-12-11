@@ -174,3 +174,45 @@ fn init_writes_config_and_gitignore() {
             .success()
     );
 }
+
+#[test]
+fn excluded_folders_are_never_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    write(&f.local, "data/keep.csv", "k");
+    write(&f.local, "data/work/ab/x.bam", "excluded by data/work/**");
+    // If projsync tried to list this folder it would fail and report it as skipped.
+    let work = f.local.join("data/work");
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o000)).unwrap();
+    let v = f.status();
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(actions(&v), vec![s("data/keep.csv", "push")]);
+    assert_eq!(v["local"]["skipped"].as_array().unwrap().len(), 0, "{v}");
+}
+
+#[test]
+fn ignored_files_inside_untracked_folders_are_found() {
+    let f = Fixture::new();
+    // analysis/ is untracked and not ignored; results/ inside it is ignored.
+    write(&f.local, "analysis/notes.md", "draft");
+    write(&f.local, "analysis/results/r.csv", "data");
+    let v = f.status();
+    assert_eq!(actions(&v), vec![s("analysis/results/r.csv", "push")]);
+    // The untracked warning names the folder once, not every file in it.
+    assert_eq!(
+        v["local"]["git"]["untracked"],
+        serde_json::json!(["analysis/"])
+    );
+}
+
+#[test]
+fn nested_repositories_in_ignored_folders_are_skipped() {
+    let f = Fixture::new();
+    write(&f.local, "data/keep.csv", "k");
+    write(&f.local, "data/vendor/tool/README", "someone else's repo");
+    f.git(&f.local.join("data/vendor/tool"), &["init", "-q"]);
+    let v = f.status();
+    assert_eq!(actions(&v), vec![s("data/keep.csv", "push")]);
+    assert_eq!(v["local"]["skipped"][0]["path"], "data/vendor/tool");
+    assert_eq!(v["local"]["skipped"][0]["reason"], "nested git repository");
+}

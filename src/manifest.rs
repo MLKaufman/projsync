@@ -57,11 +57,14 @@ impl Manifest {
 /// Exclude patterns from .projsync.toml, plus the built-in `.projsync/`.
 pub struct Excludes {
     set: GlobSet,
+    /// `dir` for each `dir/**` pattern: lets a walk skip the folder itself.
+    dir_set: GlobSet,
 }
 
 impl Excludes {
     pub fn new(patterns: &[String]) -> Result<Self> {
         let mut b = GlobSetBuilder::new();
+        let mut dirs = GlobSetBuilder::new();
         for raw in patterns {
             // gitignore-style: a leading '/' anchors to the repo root, a
             // trailing '/' (directory) is accepted, and a pattern with no
@@ -71,20 +74,29 @@ impl Excludes {
             if p.is_empty() {
                 continue;
             }
-            let mut add = |pat: &str| -> Result<()> {
-                let g = GlobBuilder::new(pat)
+            let glob = |pat: &str| {
+                GlobBuilder::new(pat)
                     .literal_separator(true)
                     .build()
-                    .with_context(|| format!("invalid exclude pattern {raw:?}"))?;
-                b.add(g);
-                Ok(())
+                    .with_context(|| format!("invalid exclude pattern {raw:?}"))
             };
-            add(p)?;
+            b.add(glob(p)?);
             if !anchored && !p.contains('/') {
-                add(&format!("**/{p}"))?;
+                b.add(glob(&format!("**/{p}"))?);
+            }
+            if let Some(dir) = p.strip_suffix("/**")
+                && !dir.is_empty()
+            {
+                dirs.add(glob(dir)?);
+                if !anchored && !dir.contains('/') {
+                    dirs.add(glob(&format!("**/{dir}"))?);
+                }
             }
         }
-        Ok(Self { set: b.build()? })
+        Ok(Self {
+            set: b.build()?,
+            dir_set: dirs.build()?,
+        })
     }
 
     /// True if `path` or any of its parent directories matches.
@@ -100,6 +112,99 @@ impl Excludes {
                 .match_indices('/')
                 .any(|(i, _)| self.set.is_match(&path[..i]))
     }
+}
+
+impl Excludes {
+    /// True if nothing under directory `dir` can be a candidate.
+    pub fn is_excluded_dir(&self, dir: &str) -> bool {
+        self.is_excluded(dir) || self.dir_set.is_match(dir)
+    }
+}
+
+/// Candidate files (git-ignored, not excluded), repo-relative and sorted,
+/// without ever listing the inside of an excluded folder. `untracked` is
+/// git's untracked-but-not-ignored listing (`GitState::untracked`).
+pub fn candidates(
+    root: &Path,
+    excludes: &Excludes,
+    untracked: &[String],
+) -> Result<(Vec<String>, Vec<Skipped>)> {
+    let untracked_dirs: Vec<String> = untracked
+        .iter()
+        .filter(|p| p.ends_with('/'))
+        .cloned()
+        .collect();
+    let mut entries = git::ignored_collapsed(root)?;
+    entries.extend(git::ignored_within(root, &untracked_dirs)?);
+
+    let found: Vec<Result<String, Skipped>> = entries
+        .par_iter()
+        .flat_map_iter(|e| match e.strip_suffix('/') {
+            Some(dir) => walk(root, dir, excludes),
+            None if excludes.is_excluded(e) => Vec::new(),
+            None => vec![Ok(e.clone())],
+        })
+        .collect();
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    for r in found {
+        match r {
+            Ok(f) => files.push(f),
+            Err(s) => skipped.push(s),
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok((files, skipped))
+}
+
+/// Every non-directory under `dir` (all of it git-ignored), skipping
+/// excluded folders and nested git repositories without reading them.
+fn walk(root: &Path, dir: &str, excludes: &Excludes) -> Vec<Result<String, Skipped>> {
+    if excludes.is_excluded_dir(dir) {
+        return Vec::new();
+    }
+    let full = root.join(dir);
+    if fs::symlink_metadata(full.join(".git")).is_ok() {
+        return vec![Err(skip(dir, "nested git repository".into()))];
+    }
+    let rd = match fs::read_dir(&full) {
+        Ok(rd) => rd,
+        Err(e) => return vec![Err(skip(dir, format!("cannot list: {e}")))],
+    };
+    let mut out = Vec::new();
+    let mut subdirs = Vec::new();
+    for ent in rd {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                out.push(Err(skip(dir, format!("cannot list: {e}"))));
+                continue;
+            }
+        };
+        let name = ent.file_name();
+        let Some(name) = name.to_str() else {
+            out.push(Err(skip(
+                &format!("{dir}/{}", name.to_string_lossy()),
+                "non-UTF-8 file name".into(),
+            )));
+            continue;
+        };
+        let rel = format!("{dir}/{name}");
+        // file_type() does not follow symlinks: a symlinked folder is a symlink.
+        match ent.file_type() {
+            Ok(ft) if ft.is_dir() => subdirs.push(rel),
+            _ if excludes.is_excluded(&rel) => {}
+            _ => out.push(Ok(rel)),
+        }
+    }
+    out.extend(
+        subdirs
+            .par_iter()
+            .flat_map_iter(|d| walk(root, d, excludes))
+            .collect::<Vec<_>>(),
+    );
+    out
 }
 
 pub fn hash_file(path: &Path) -> io::Result<String> {
@@ -149,7 +254,7 @@ pub fn build(
 ) -> Result<Manifest> {
     let mut git = git::state(root)?;
     git.untracked.retain(|p| p != ARCHIVE_MANIFEST);
-    let candidates = git::ignored_files(root)?;
+    let (candidates, walk_skipped) = candidates(root, excludes, &git.untracked)?;
     let cache = if use_cache {
         load_cache(root)
     } else {
@@ -163,7 +268,7 @@ pub fn build(
         .map(|p| stat_entry(root, p))
         .collect();
     let mut files = Vec::new();
-    let mut skipped = Vec::new();
+    let mut skipped = walk_skipped;
     let mut todo = Vec::new();
     for r in stats {
         match r {
@@ -380,6 +485,22 @@ mod tests {
             hash_file(&f).unwrap(),
             blake3::hash(&data).to_hex().to_string()
         );
+    }
+
+    #[test]
+    fn excluded_dirs_for_pruning() {
+        let e = ex(&["work/**", ".venv", "renv/library", "/top/**", "*.tmp"]);
+        assert!(e.is_excluded_dir("work"), "dir/** prunes the dir itself");
+        assert!(
+            !e.is_excluded("work"),
+            "but a file named work is still a file"
+        );
+        assert!(e.is_excluded_dir("a/b/.venv"));
+        assert!(e.is_excluded_dir("renv/library"));
+        assert!(e.is_excluded_dir("top"));
+        assert!(!e.is_excluded_dir("x/top"));
+        assert!(!e.is_excluded_dir("data"));
+        assert!(!e.is_excluded_dir("renv"));
     }
 
     #[test]

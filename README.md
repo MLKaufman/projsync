@@ -127,8 +127,11 @@ Deleting a file on one side is **not** propagated; `status` lists it as
 
 ## How it works
 
-- Candidates: `git ls-files --others --ignored --exclude-standard`, minus
-  excludes, `.projsync/` and `MANIFEST.blake3`. Symlinks are skipped (listed).
+- Candidates: git-ignored, untracked files, minus excludes, `.projsync/` and
+  `MANIFEST.blake3`. git lists them with wholly ignored folders collapsed,
+  and projsync walks those folders itself, never opening an excluded one, so
+  a huge `renv/library`, `.venv` or Nextflow `work/` costs almost nothing.
+  Nested git repositories and symlinks are skipped (listed).
 - Each side keeps a blake3 hash cache (`.projsync/hashcache.json`); a file is
   re-read only if its size or mtime changed. `archive` ignores the cache.
 - The last synced state is `.projsync/base.json` in the local clone; local vs

@@ -73,8 +73,13 @@ pub fn resolve_root(path: &Path) -> Result<PathBuf> {
     Ok(canon)
 }
 
-/// Ignored, untracked files (the files projsync is responsible for).
-pub fn ignored_files(root: &Path) -> Result<Vec<String>> {
+/// Ignored, untracked paths. A directory whose contents are all ignored is
+/// collapsed to one `dir/` entry and git does not descend into it, so the
+/// caller can skip excluded folders instead of listing every file in them.
+///
+/// Caveat: git's collapsed listing does not report ignored files inside
+/// untracked (not ignored) directories; see `ignored_within`.
+pub fn ignored_collapsed(root: &Path) -> Result<Vec<String>> {
     split_z(ok(
         root,
         &[
@@ -83,8 +88,32 @@ pub fn ignored_files(root: &Path) -> Result<Vec<String>> {
             "--others",
             "--ignored",
             "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
         ],
     )?)
+}
+
+/// Ignored files inside the given untracked directories, listed in full
+/// (collapsing would hide them).
+pub fn ignored_within(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args: Vec<String> = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(dirs.iter().map(|d| format!(":(literal){d}")));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    split_z(ok(root, &args)?)
 }
 
 /// Tracked files at or under `path` (repo-relative).
@@ -105,11 +134,19 @@ pub fn is_ignored(root: &Path, path: &str) -> Result<bool> {
     }
 }
 
-/// Untracked files that are NOT ignored: neither git nor projsync syncs them.
+/// Untracked paths that are NOT ignored: neither git nor projsync syncs
+/// them. A wholly untracked directory is one `dir/` entry.
 pub fn untracked_unignored(root: &Path) -> Result<Vec<String>> {
     split_z(ok(
         root,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+        ],
     )?)
 }
 

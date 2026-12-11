@@ -78,7 +78,7 @@ pub fn compute(root: &Path, cfg: &Config) -> Result<Report> {
         if !m.git.untracked.is_empty() {
             warnings.push(list(
                 &format!(
-                    "{name}: {} untracked file(s) are neither committed nor git-ignored, \
+                    "{name}: {} untracked path(s) are neither committed nor git-ignored, \
                      so NEITHER git nor projsync will sync them (commit them or add them to .gitignore)",
                     m.git.untracked.len()
                 ),

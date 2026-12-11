@@ -137,9 +137,11 @@ pub fn verify(root: &Path, progress_label: Option<&str>) -> Result<Report> {
         .map(|c| c.exclude)
         .unwrap_or_default();
     let excludes = Excludes::new(&patterns)?;
-    report.extra = git::ignored_files(&root)?
+    let (candidates, _) =
+        crate::manifest::candidates(&root, &excludes, &git::untracked_unignored(&root)?)?;
+    report.extra = candidates
         .into_iter()
-        .filter(|p| !p.ends_with('/') && !excludes.is_excluded(p) && !listed.contains(p.as_str()))
+        .filter(|p| !listed.contains(p.as_str()))
         .collect();
 
     report.failed.sort();
