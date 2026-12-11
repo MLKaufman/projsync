@@ -11,12 +11,15 @@ README.md; this file is for working on the code.
 ## Status
 All four original milestones are done (manifest+status, push/pull, conflicts,
 archive/restore), plus: `ignore`, `verify`, hashing progress, pruning of
-excluded folders, a run lock, `--propagate-deletes`.
+excluded folders, a run lock, `--propagate-deletes`, shell completions,
+shortened plans (`-v`), partial sync (`[paths...]`, `restore --only`), a
+free-space check, an operation log (`log`), and `trash` / `trash empty`.
 
 **Never run against a real HPC yet.** Every test uses a local-path "remote".
 Untested for real: ssh + ControlMaster/Duo, macOS openrsync talking to
 Alpine's GNU rsync, the remote `sh -s` scripts (conflict copies, trash moves,
-chmod, MANIFEST write), `--progress-label` over ssh. Treat bug reports from
+trash empty, chmod, MANIFEST write), `df -Pk` on Alpine storage (quotas it
+can't see), `--progress-label` and `--trash-only` over ssh. Treat bug reports from
 the first Alpine run as top priority.
 
 Open housekeeping: no LICENSE, no CI (GitHub Actions running `cargo test` on
@@ -33,16 +36,22 @@ remote_bin = "~/.cargo/bin/projsync"         # optional; left unquoted so ~ expa
   anchored, trailing `/` accepted; excluding a folder excludes everything in it.
 - `.projsync/` (gitignored, per clone): `base.json` (last synced state, local
   clone only), `hashcache.json` (per side), `config.toml` (per-clone override
-  of `remote`/`remote_bin`, written by restore), `lock`, `trash/`.
+  of `remote`/`remote_bin`, written by restore), `lock`, `trash/<stamp>/`,
+  `log` (append-only text, one block per run that changed something).
 - `MANIFEST.blake3` at the archive root (b3sum format). `.projsync/` and
   `MANIFEST.blake3` are always excluded.
 
 ## Commands
-init | ignore | status | push | pull | sync | archive | restore | verify | manifest
+init | ignore | status | push | pull | sync | archive | restore | verify |
+trash [empty] | log | completions | manifest
 - status is read-only (only writes the hash cache). push/pull/sync/archive
   show the plan and confirm; `--yes` skips; no tty and no `--yes` → refuse.
+- status/push/pull/sync take optional paths (scope::Scope): everything is
+  still compared and next_base sees the full report; only build_plan filters.
 - `manifest --json [--rehash] [--progress-label L] <path>` is what the local
   side runs over ssh; output is `Manifest` JSON, versioned by MANIFEST_VERSION.
+  Hidden `--trash-only` returns just the trash (for `projsync trash`). New
+  Manifest fields get `#[serde(default)]` so the version needn't change.
 
 ## Algorithm (as built)
 1. Git preflight (status::preflight): both sides clean, each HEAD == its
@@ -57,16 +66,20 @@ init | ignore | status | push | pull | sync | archive | restore | verify | manif
 4. Three-way diff (diff::classify, by hash; None = absent): l==r in sync;
    l==base → remote changed (pull / deleted remotely); r==base → push /
    deleted locally; otherwise conflict, except delete-vs-edit → keep the edit.
-5. Plan (sync::build_plan) → conflict copies → rsync push → rsync pull →
-   deletions (trash). base.json is saved after each step that succeeds.
+5. Plan (sync::build_plan, limited to the scope) → read-only guard → free
+   space check (df, unless --no-space-check) → confirm → conflict copies →
+   rsync push → rsync pull → deletions (trash). base.json is saved, and the
+   step appended to .projsync/log, after each step that succeeds.
 6. rsync: `-t --partial -0 --files-from` over the shared ssh connection.
 
 ## Invariants — don't break these
 - push never writes locally; pull never writes to the remote
   (Direction::allows). `--prefer` against the direction is refused.
-- Nothing is ever deleted outright: deletions need `--propagate-deletes` and
-  go to `.projsync/trash/<stamp>/`; conflict copies never overwrite;
-  `archive` never deletes; a read-only remote is never written.
+- Nothing is ever deleted outright by a transfer: deletions need
+  `--propagate-deletes` and go to `.projsync/trash/<stamp>/`; conflict copies
+  never overwrite; `archive` never deletes; a read-only remote is never
+  written. `trash empty` is the only permanent deletion, and it always asks
+  (or needs `--yes`).
 - base.json only changes after the corresponding transfer succeeded.
 - The untracked-but-not-ignored warning stays: those files are synced by
   nobody. Excludes do NOT hide it (deliberate).
@@ -82,14 +95,17 @@ init | ignore | status | push | pull | sync | archive | restore | verify | manif
 main.rs CLI (clap) and output · config.rs Config, Remote, DEFAULT_EXCLUDES,
 per-clone override · git.rs git queries · manifest.rs Excludes, candidates,
 hashing, cache · diff.rs three-way classify · status.rs report/preflight/render
-· sync.rs plan, conflicts, rsync, trash, next_base · remote.rs ssh, remote
-manifest, run_script, write_file · archive.rs archive + restore · verify.rs ·
-ignore.rs · lock.rs · progress.rs · state.rs base.json, write_atomic · util.rs
+· sync.rs plan, conflicts, space check, rsync, trash moves, next_base ·
+remote.rs ssh, remote manifest, run_script, write_file, free_bytes ·
+archive.rs archive + restore · scope.rs partial-sync paths · trash.rs trash
+listing/emptying · oplog.rs .projsync/log · verify.rs · ignore.rs · lock.rs ·
+progress.rs · state.rs base.json, write_atomic · util.rs
 
 ## Build & test
 `cargo test` (unit tests in modules; end-to-end in tests/, fixture in
 tests/common: bare origin + "local" and "remote" clones, remote given as a
-path, so needs git and rsync but no ssh). `cargo clippy --all-targets` and
+path, so needs git and rsync but no ssh). `PROJSYNC_FAKE_FREE_BYTES`
+overrides df, for tests only. `cargo clippy --all-targets` and
 `cargo fmt` are kept clean. The user builds on Alpine itself
 (`cargo install --git ...`), so no musl/cross-compile setup.
 
