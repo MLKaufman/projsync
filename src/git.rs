@@ -87,18 +87,22 @@ pub fn ignored_files(root: &Path) -> Result<Vec<String>> {
     )?)
 }
 
-/// Tracked files that match the ignore rules (git keeps tracking them).
-pub fn tracked_but_ignored(root: &Path) -> Result<Vec<String>> {
-    split_z(ok(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--ignored",
-            "--exclude-standard",
-        ],
-    )?)
+/// Tracked files at or under `path` (repo-relative).
+pub fn tracked_under(root: &Path, path: &str) -> Result<Vec<String>> {
+    split_z(ok(root, &["ls-files", "-z", "--cached", "--", path])?)
+}
+
+/// Whether git ignores `path` (repo-relative).
+pub fn is_ignored(root: &Path, path: &str) -> Result<bool> {
+    let out = run(root, &["check-ignore", "-q", "--", path])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "`git check-ignore {path}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 /// Untracked files that are NOT ignored: neither git nor projsync syncs them.

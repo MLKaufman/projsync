@@ -93,7 +93,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 
 | Command | What it does |
 |---|---|
-| `ignore <path or pattern>...` | Keep things local-only: adds them to `.gitignore` **and** `exclude`, so neither git nor projsync syncs them. An existing path is anchored to its location (`/analysis/.venv/`); anything else is a pattern (`.venv`, `*.log`) matching at any depth. Warns about files git already tracks. |
+| `ignore <path or pattern>...` | Stop projsync syncing something: adds it to `exclude` in `.projsync.toml`, keeping the file's comments and layout. An existing path is anchored to its location (`/analysis/.venv/`); anything else is a pattern (`.venv`, `*.log`) matching at any depth. `.gitignore` is not changed; it notes when a path isn't git-ignored or is tracked by git. |
 | `status [--json] [-v]` | Read-only: what push/pull would do, conflicts, git problems, untracked-but-not-ignored files (synced by nobody). |
 | `push` / `pull` / `sync` | Copy one-sided changes with rsync. Shows the plan and asks first (`--yes` skips). `--progress` for rsync progress. |
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |

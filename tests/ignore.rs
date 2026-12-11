@@ -6,75 +6,68 @@ use common::{Fixture, actions, s, write};
 use std::fs;
 
 #[test]
-fn ignore_makes_files_local_only() {
+fn ignore_adds_to_exclude_only() {
     let f = Fixture::new();
-    // Not ignored yet: status warns that nobody syncs it.
-    write(&f.local, "analysis/.venv/bin/python", "#!");
-    // Ignored by git (data/), so projsync would push it.
-    write(&f.local, "data/scratch/tmp.bin", "x");
+    write(&f.local, "data/scratch/tmp.bin", "x"); // git-ignored via data/
     write(&f.local, "data/keep.csv", "k");
-    let v = f.status();
-    assert!(
-        v["warnings"]
-            .to_string()
-            .contains("analysis/.venv/bin/python"),
-        "{v}"
-    );
-    assert!(v["warnings"].to_string().contains("projsync ignore"), "{v}");
+    fs::create_dir(f.local.join("analysis")).unwrap();
+    let gitignore = fs::read_to_string(f.local.join(".gitignore")).unwrap();
 
     // Run from a subdirectory: paths are relative to where you are.
     let o = f.projsync(
         &f.local.join("analysis"),
-        &["ignore", ".venv", "../data/scratch"],
+        &["ignore", "../data/scratch", "*.log"],
     );
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.contains("/analysis/.venv/"), "{out}");
     assert!(
-        out.contains("Commit and push .gitignore and .projsync.toml"),
+        out.contains("/data/scratch/") && out.contains("added to exclude"),
         "{out}"
     );
+    assert!(out.contains("Commit and push .projsync.toml"), "{out}");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "",
+        "no notes for a git-ignored path"
+    );
 
-    let gi = fs::read_to_string(f.local.join(".gitignore")).unwrap();
-    assert!(gi.ends_with("/analysis/.venv/\n/data/scratch/\n"), "{gi}");
+    assert_eq!(
+        fs::read_to_string(f.local.join(".gitignore")).unwrap(),
+        gitignore
+    );
     let cfg = projsync::config::Config::load(&f.local).unwrap();
     assert_eq!(
         cfg.exclude,
-        [
-            "data/work/**",
-            "*.tmp",
-            "/analysis/.venv/",
-            "/data/scratch/"
-        ]
+        ["data/work/**", "*.tmp", "/data/scratch/", "*.log"]
     );
-
-    let v = f.status();
-    assert_eq!(
-        v["local"]["git"]["untracked"].as_array().unwrap().len(),
-        0,
-        "{v}"
-    );
-    assert_eq!(actions(&v), vec![s("data/keep.csv", "push")]);
+    assert_eq!(actions(&f.status()), vec![s("data/keep.csv", "push")]);
 
     // Running it again changes nothing.
-    let o = f.projsync(&f.local, &["ignore", "analysis/.venv", "data/scratch/"]);
+    let before = fs::read_to_string(f.local.join(".projsync.toml")).unwrap();
+    let o = f.projsync(&f.local, &["ignore", "data/scratch/", "*.log"]);
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.matches("already in both").count() == 2, "{out}");
+    assert_eq!(out.matches("already excluded").count(), 2, "{out}");
     assert!(!out.contains("Commit and push"), "{out}");
-    assert_eq!(fs::read_to_string(f.local.join(".gitignore")).unwrap(), gi);
+    assert_eq!(
+        fs::read_to_string(f.local.join(".projsync.toml")).unwrap(),
+        before
+    );
 }
 
 #[test]
-fn ignore_patterns_and_tracked_warning() {
+fn ignore_notes_untracked_and_tracked_paths() {
     let f = Fixture::new();
-    let o = f.projsync(&f.local, &["ignore", "*.log", "README.md"]);
+    write(&f.local, "analysis/.venv/bin/python", "#!"); // not git-ignored
+    let o = f.projsync(&f.local, &["ignore", "analysis/.venv", "README.md"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let gi = fs::read_to_string(f.local.join(".gitignore")).unwrap();
-    assert!(gi.ends_with("*.log\n/README.md\n"), "{gi}");
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("1 file(s) are tracked by git"), "{err}");
-    assert!(err.contains("    README.md"), "{err}");
-    assert!(err.contains("git rm --cached"), "{err}");
+    assert!(err.contains("analysis/.venv is not in .gitignore"), "{err}");
+    assert!(err.contains("README.md is tracked by git"), "{err}");
+    assert!(
+        !fs::read_to_string(f.local.join(".gitignore"))
+            .unwrap()
+            .contains(".venv")
+    );
     assert!(f.local.join("README.md").exists(), "never deletes anything");
 }
 

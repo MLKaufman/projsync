@@ -1,6 +1,5 @@
-//! `projsync ignore`: keep files local-only by adding them to both
-//! `.gitignore` (so git doesn't track them) and `exclude` in `.projsync.toml`
-//! (so projsync doesn't sync them).
+//! `projsync ignore`: stop projsync syncing files by adding them to `exclude`
+//! in `.projsync.toml`. `.gitignore` is left alone.
 
 use crate::{
     config::{CONFIG_FILE, Config},
@@ -12,43 +11,57 @@ use toml_edit::{Array, DocumentMut, Item, Value};
 
 #[derive(Debug, Default)]
 pub struct Outcome {
-    /// (pattern, added to .gitignore, added to .projsync.toml)
-    pub patterns: Vec<(String, bool, bool)>,
-    /// Tracked files that now match .gitignore but stay tracked by git.
-    pub still_tracked: Vec<String>,
+    /// (pattern, newly added to .projsync.toml)
+    pub patterns: Vec<(String, bool)>,
+    /// Existing targets git does not ignore: git could still commit them.
+    pub not_git_ignored: Vec<String>,
+    /// Existing targets (or files in them) tracked by git: projsync never
+    /// syncs tracked files, so the exclude has no effect on them.
+    pub tracked: Vec<String>,
+}
+
+/// A resolved target: the exclude pattern, plus the repo-relative path if it
+/// named an existing file or folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub pattern: String,
+    pub path: Option<String>,
 }
 
 pub fn ignore(root: &Path, cwd: &Path, targets: &[String]) -> Result<Outcome> {
-    let patterns = targets
+    let targets = targets
         .iter()
-        .map(|t| to_pattern(root, cwd, t))
+        .map(|t| resolve(root, cwd, t))
         .collect::<Result<Vec<_>>>()?;
+    let patterns: Vec<String> = targets.iter().map(|t| t.pattern.clone()).collect();
+    let added = add_excludes(root, &patterns)?;
 
-    let tracked_before: HashSet<String> = git::tracked_but_ignored(root)?.into_iter().collect();
-    // .projsync.toml first: it is the one that can fail to parse.
-    let in_toml = add_excludes(root, &patterns)?;
-    let in_git = add_gitignore(root, &patterns)?;
-    let still_tracked = git::tracked_but_ignored(root)?
+    let mut out = Outcome::default();
+    for t in &targets {
+        if let Some(path) = &t.path {
+            if !git::tracked_under(root, path)?.is_empty() {
+                out.tracked.push(path.clone());
+            } else if !git::is_ignored(root, path)? {
+                out.not_git_ignored.push(path.clone());
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    out.patterns = patterns
         .into_iter()
-        .filter(|p| !tracked_before.contains(p))
+        .filter(|p| seen.insert(p.clone()))
+        .map(|p| {
+            let new = added.contains(&p);
+            (p, new)
+        })
         .collect();
-
-    Ok(Outcome {
-        patterns: patterns
-            .into_iter()
-            .map(|p| {
-                let (g, t) = (in_git.contains(&p), in_toml.contains(&p));
-                (p, g, t)
-            })
-            .collect(),
-        still_tracked,
-    })
+    Ok(out)
 }
 
 /// An existing file or folder (relative to `cwd`) becomes a pattern anchored
 /// at the repo root (`/dir/` for a folder); anything else is a pattern used
 /// as given (`.venv`, `*.log`), which matches at any depth.
-pub fn to_pattern(root: &Path, cwd: &Path, target: &str) -> Result<String> {
+pub fn resolve(root: &Path, cwd: &Path, target: &str) -> Result<Target> {
     let target = target.trim();
     if target.is_empty() {
         bail!("empty path or pattern");
@@ -56,7 +69,12 @@ pub fn to_pattern(root: &Path, cwd: &Path, target: &str) -> Result<String> {
     let path = cwd.join(target);
     let md = match fs::symlink_metadata(&path) {
         Ok(md) => md,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Target {
+                pattern: target.to_string(),
+                path: None,
+            });
+        }
         Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
     };
     // Resolve `.`/`..` and symlinked parents, but don't follow a symlink target itself.
@@ -80,7 +98,10 @@ pub fn to_pattern(root: &Path, cwd: &Path, target: &str) -> Result<String> {
         bail!("{target} is inside .git");
     }
     let dir = if md.is_dir() { "/" } else { "" };
-    Ok(format!("/{}{dir}", escape(&rel)))
+    Ok(Target {
+        pattern: format!("/{}{dir}", escape(&rel)),
+        path: Some(rel),
+    })
 }
 
 /// Escape characters that .gitignore and globs would treat as wildcards.
@@ -97,33 +118,6 @@ fn escape(path: &str) -> String {
         s.push_str("\\ ");
     }
     s
-}
-
-/// Append patterns not already present; returns the ones added.
-pub fn add_gitignore(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
-    let path = root.join(".gitignore");
-    let mut text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).context("reading .gitignore"),
-    };
-    let existing: HashSet<&str> = text.lines().map(str::trim).collect();
-    let new: Vec<String> = dedup(patterns)
-        .into_iter()
-        .filter(|p| !existing.contains(p.as_str()))
-        .collect();
-    if new.is_empty() {
-        return Ok(new);
-    }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    for p in &new {
-        text += p;
-        text.push('\n');
-    }
-    fs::write(&path, text).context("writing .gitignore")?;
-    Ok(new)
 }
 
 /// Append patterns to `exclude` in .projsync.toml, keeping its formatting and
@@ -195,27 +189,27 @@ mod tests {
         let sub = root.join("analysis");
 
         assert_eq!(
-            to_pattern(&root, &sub, ".venv").unwrap(),
+            resolve(&root, &sub, ".venv").unwrap().pattern,
             "/analysis/.venv/"
         );
         assert_eq!(
-            to_pattern(&root, &root, "analysis/.venv/").unwrap(),
+            resolve(&root, &root, "analysis/.venv/").unwrap().pattern,
             "/analysis/.venv/"
         );
         assert_eq!(
-            to_pattern(&root, &sub, "./.venv/lib/..").unwrap(),
+            resolve(&root, &sub, "./.venv/lib/..").unwrap().pattern,
             "/analysis/.venv/"
         );
         assert_eq!(
-            to_pattern(&root, &sub, "notes [draft].txt").unwrap(),
+            resolve(&root, &sub, "notes [draft].txt").unwrap().pattern,
             "/analysis/notes \\[draft\\].txt"
         );
         // Not an existing path: a pattern, used as given.
-        assert_eq!(to_pattern(&root, &sub, "*.log").unwrap(), "*.log");
-        assert_eq!(to_pattern(&root, &root, "venv").unwrap(), "venv");
+        assert_eq!(resolve(&root, &sub, "*.log").unwrap().pattern, "*.log");
+        assert_eq!(resolve(&root, &root, "venv").unwrap().pattern, "venv");
 
-        assert!(to_pattern(&root, &sub, "..").is_err(), "whole repo");
-        assert!(to_pattern(&root, &root, "/").is_err(), "outside");
+        assert!(resolve(&root, &sub, "..").is_err(), "whole repo");
+        assert!(resolve(&root, &root, "/").is_err(), "outside");
     }
 
     #[test]
@@ -272,20 +266,5 @@ mod tests {
         fs::write(root.join(CONFIG_FILE), "remote = \"h:/p\"\n").unwrap();
         add_excludes(root, &["b".into()]).unwrap();
         assert!(Config::load(root).unwrap().exclude == ["b"]);
-    }
-
-    #[test]
-    fn gitignore_appends_once() {
-        let d = tempfile::tempdir().unwrap();
-        fs::write(d.path().join(".gitignore"), "data/").unwrap();
-        assert_eq!(
-            add_gitignore(d.path(), &["/x/".into(), "data/".into()]).unwrap(),
-            ["/x/"]
-        );
-        assert!(add_gitignore(d.path(), &["/x/".into()]).unwrap().is_empty());
-        assert_eq!(
-            fs::read_to_string(d.path().join(".gitignore")).unwrap(),
-            "data/\n/x/\n"
-        );
     }
 }
