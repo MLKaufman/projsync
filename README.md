@@ -66,9 +66,22 @@ don't, and reinstalling with `--force` fixes it.
 
 ```toml
 remote = "alpine-dtn:/pl/active/lab/proj-x"
-exclude = ["work/**", ".nextflow*", ".snakemake/**", "renv/library/**"]
-# remote_bin = "~/bin/projsync"
+exclude = [".venv", "renv/library", "work/**", ".nextflow*", ...]
+# remote_bin = "~/.cargo/bin/projsync"
 ```
+
+`init` fills `exclude` with a default list of things that can be rebuilt and
+shouldn't be copied between machines:
+
+- Python environments and caches: `.venv`, `venv`, `.conda`, `.pixi`,
+  `__pycache__`, `*.pyc`, `.ipynb_checkpoints`, and test/lint caches;
+- renv's package library and scratch folders, plus `.Rproj.user` and
+  `.Rhistory` (`renv/cellar` and `renv/local` hold package sources, so they
+  are kept);
+- workflow work directories and logs: `work/**`, `.nextflow*`, `.snakemake/**`;
+- `node_modules`, `.quarto`, `.DS_Store`, `Thumbs.db`.
+
+Edit the list per project. Only files git already ignores are synced at all.
 
 Exclude patterns are relative to the repo root; a pattern without `/` matches
 at any depth, like in `.gitignore`. Excluding a directory excludes everything

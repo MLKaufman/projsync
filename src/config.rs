@@ -10,6 +10,68 @@ pub const CONFIG_FILE: &str = ".projsync.toml";
 /// Git-ignored per-clone state directory (base manifest, hash cache).
 pub const STATE_DIR: &str = ".projsync";
 
+/// Exclude patterns `projsync init` writes into a new .projsync.toml:
+/// environments, caches and workflow scratch that can be rebuilt and
+/// shouldn't be copied between machines. Grouped for the comments in the file.
+pub const DEFAULT_EXCLUDES: &[(&str, &[&str])] = &[
+    (
+        "Python environments and caches",
+        &[
+            ".venv",
+            "venv",
+            ".conda",
+            ".pixi",
+            "__pycache__",
+            "*.pyc",
+            ".ipynb_checkpoints",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".tox",
+            ".nox",
+        ],
+    ),
+    (
+        "R: renv's package library and scratch (renv/cellar and renv/local hold package sources, so they are kept)",
+        &[
+            "renv/library",
+            "renv/staging",
+            "renv/sandbox",
+            "renv/python",
+            ".Rproj.user",
+            ".Rhistory",
+        ],
+    ),
+    (
+        "Workflow managers' work directories and logs",
+        &["work/**", ".nextflow*", ".snakemake/**"],
+    ),
+    (
+        "Other tools and OS clutter",
+        &["node_modules", ".quarto", ".DS_Store", "Thumbs.db"],
+    ),
+];
+
+pub fn default_excludes() -> Vec<String> {
+    DEFAULT_EXCLUDES
+        .iter()
+        .flat_map(|(_, pats)| pats.iter().map(|p| p.to_string()))
+        .collect()
+}
+
+/// `exclude = [...]` for a new config file, one commented group per line.
+pub fn default_excludes_toml() -> String {
+    let mut s = String::from("exclude = [\n");
+    for (comment, pats) in DEFAULT_EXCLUDES {
+        let quoted: Vec<String> = pats
+            .iter()
+            .map(|p| toml::Value::String(p.to_string()).to_string())
+            .collect();
+        s += &format!("    # {comment}\n    {},\n", quoted.join(", "));
+    }
+    s + "]\n"
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -197,6 +259,14 @@ mod tests {
         .unwrap();
         let c = Config::load(r).unwrap();
         assert_eq!((c.remote.as_str(), c.exclude.len()), ("h:/new", 1));
+    }
+
+    #[test]
+    fn default_excludes_render_as_valid_toml() {
+        let text = format!("remote = \"h:/p\"\n{}", default_excludes_toml());
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!(c.exclude, default_excludes());
+        assert!(c.exclude.contains(&".venv".to_string()));
     }
 
     #[test]

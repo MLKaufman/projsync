@@ -202,14 +202,15 @@ fn init(remote: &str, force: bool) -> Result<()> {
 # data transfer node (not a login node), on project/persistent storage (not scratch).
 remote = {}
 
-# Never synced. Paths are relative to the repo root; a pattern without '/'
-# matches at any depth, like in .gitignore.
-exclude = ["work/**", ".nextflow*", ".snakemake/**", "renv/library/**"]
-
+# Never synced (only git-ignored files are synced at all). Paths are relative
+# to the repo root; a pattern without '/' matches at any depth, like in
+# .gitignore, and excluding a folder excludes everything in it.
+{}
 # Command that runs projsync on the remote, if it is not on the ssh PATH:
-# remote_bin = "~/bin/projsync"
+# remote_bin = "~/.cargo/bin/projsync"
 "#,
-        toml::Value::String(remote.to_string())
+        toml::Value::String(remote.to_string()),
+        projsync::config::default_excludes_toml()
     );
     fs::write(&cfg_path, text)?;
     println!("wrote {}", cfg_path.display());

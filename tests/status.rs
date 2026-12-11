@@ -156,6 +156,7 @@ fn init_writes_config_and_gitignore() {
     );
     let cfg = projsync::config::Config::load(&dir).unwrap();
     assert_eq!(cfg.remote, "alpine:/pl/active/lab/proj-x");
+    assert_eq!(cfg.exclude, projsync::config::default_excludes());
     assert_eq!(
         fs::read_to_string(dir.join(".gitignore")).unwrap(),
         "data/\n.projsync/\n"

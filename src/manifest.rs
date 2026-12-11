@@ -230,6 +230,41 @@ mod tests {
     }
 
     #[test]
+    fn default_excludes() {
+        let e = Excludes::new(&crate::config::default_excludes()).unwrap();
+        for p in [
+            ".venv/lib/python3.12/site-packages/x.py",
+            "analysis/venv/bin/python",
+            "src/pkg/__pycache__/m.cpython-312.pyc",
+            "scripts/old.pyc",
+            "notebooks/.ipynb_checkpoints/a-checkpoint.ipynb",
+            "renv/library/macos/R-4.4/aarch64/dplyr/DESCRIPTION",
+            "renv/staging/1/x",
+            ".Rproj.user/shared/notebooks/x",
+            "sub/.Rhistory",
+            "work/3f/ab12/output.bam",
+            ".nextflow.log.2",
+            ".snakemake/metadata/x",
+            "app/node_modules/left-pad/index.js",
+            "data/.DS_Store",
+        ] {
+            assert!(e.is_excluded(p), "{p} should be excluded");
+        }
+        for p in [
+            "results/table.csv",
+            "data/raw/sample.fastq.gz",
+            "renv/cellar/mypkg_0.1.tar.gz",
+            "renv/local/mypkg_0.1.tar.gz",
+            "data/work/x",
+            "environments/conda.yml",
+            "venv_notes.txt",
+            ".RData",
+        ] {
+            assert!(!e.is_excluded(p), "{p} should be synced");
+        }
+    }
+
+    #[test]
     fn bad_pattern() {
         assert!(Excludes::new(&["a/[".to_string()]).is_err());
     }
