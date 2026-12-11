@@ -5,10 +5,54 @@ clone and an HPC clone of the same git repository, and archive/restore whole
 projects on the HPC. Git syncs tracked files; projsync never touches `.git` or
 tracked files.
 
+## Install
+
+projsync must be installed on **both** machines: the HPC side hashes its own
+files, so data never has to travel just to be compared. It is a single binary
+in your home directory; no admin rights or modules are needed.
+
+You need a recent Rust toolchain (edition 2024). Install it in your home
+directory with [rustup](https://rustup.rs):
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+source ~/.cargo/env
+```
+
+Then build and install projsync into `~/.cargo/bin` (run the same command
+with `--force` to update):
+
+```bash
+cargo install --git https://github.com/MLKaufman/projsync
+```
+
+**On the HPC:**
+
+- Build on a compile node, not a login node (on CU Boulder's Alpine: `acompile`).
+- If your home quota is small, put the toolchain on project storage: before
+  running the rustup installer, set
+  `export RUSTUP_HOME=/projects/$USER/rustup CARGO_HOME=/projects/$USER/cargo`.
+- projsync is run over non-interactive ssh, which usually doesn't load
+  `~/.cargo/env`. Check from your own machine:
+  ```bash
+  ssh alpine 'command -v projsync'
+  ```
+  If that prints nothing, add this to each project's `.projsync.toml`:
+  ```toml
+  remote_bin = "~/.cargo/bin/projsync"
+  ```
+- Optionally run the test suite there once, to check that the cluster's git
+  and rsync behave as expected:
+  ```bash
+  git clone https://github.com/MLKaufman/projsync && cd projsync && cargo test
+  ```
+
+Both sides must run the same manifest version; projsync tells you if they
+don't, and reinstalling with `--force` fixes it.
+
 ## Setup
 
-1. Install `projsync` on both machines. On the HPC it is run over
-   non-interactive ssh, so either put it on that PATH or set `remote_bin`.
+1. Install `projsync` on both machines (see above).
 2. In your local clone:
    ```bash
    projsync init alpine-dtn:/pl/active/lab/proj-x
