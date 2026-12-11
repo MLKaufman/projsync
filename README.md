@@ -229,6 +229,9 @@ hash at the same time. Files of 64 MiB and up are hashed on several cores.
 
 ## Development
 
+Step-by-step manual test plan (Mac rehearsal, then Alpine): [docs/manual-testing.md](docs/manual-testing.md).
+
+
 ```bash
 cargo test
 ```
