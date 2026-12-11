@@ -266,7 +266,9 @@ pub fn hash_file_counted(path: &Path, counter: &Counter) -> io::Result<String> {
 }
 
 /// Build the manifest for the clone at `root` (already resolved to the repo top).
-/// Hashes are reused from this side's hash cache when size and mtime match.
+/// Hashes are reused from this side's hash cache when size, mtime and inode
+/// match (rsync replaces a file with a new inode, so a same-size,
+/// same-mtime replacement is still noticed).
 /// With `use_cache` false every file is re-read (the fresh hashes still
 /// refresh the cache). With `progress` Some(label), long hashing runs print
 /// progress lines to stderr.
@@ -292,14 +294,18 @@ pub fn build(
         .map(|p| stat_entry(root, p))
         .collect();
     let mut files = Vec::new();
+    let mut inodes: HashMap<String, u64> = HashMap::new();
     let mut skipped = walk_skipped;
     let mut todo = Vec::new();
     for r in stats {
         match r {
-            Ok(st) => match cached(&st, &cache) {
-                Some(f) => files.push(f),
-                None => todo.push(st),
-            },
+            Ok(st) => {
+                inodes.insert(st.rel.clone(), st.ino);
+                match cached(&st, &cache) {
+                    Some(f) => files.push(f),
+                    None => todo.push(st),
+                }
+            }
             Err(s) => skipped.push(s),
         }
     }
@@ -322,7 +328,7 @@ pub fn build(
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
 
     // Best effort: an archived (read-only) clone can't store its cache.
-    let _ = save_cache(root, &files);
+    let _ = save_cache(root, &files, &inodes);
 
     Ok(Manifest {
         version: MANIFEST_VERSION,
@@ -341,6 +347,17 @@ struct Stat {
     rel: String,
     size: u64,
     mtime: i64,
+    ino: u64,
+}
+
+/// A hash cache entry: the file entry plus the inode it was hashed from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CacheEntry {
+    #[serde(flatten)]
+    file: FileEntry,
+    /// Absent in caches from older versions: those entries miss once.
+    #[serde(default)]
+    ino: u64,
 }
 
 fn skip(rel: &str, reason: String) -> Skipped {
@@ -366,14 +383,15 @@ fn stat_entry(root: &Path, rel: &str) -> Result<Stat, Skipped> {
         rel: rel.to_string(),
         size: md.len(),
         mtime: md.mtime() * 1_000_000_000 + md.mtime_nsec(),
+        ino: md.ino(),
     })
 }
 
-fn cached(st: &Stat, cache: &HashMap<String, FileEntry>) -> Option<FileEntry> {
+fn cached(st: &Stat, cache: &HashMap<String, CacheEntry>) -> Option<FileEntry> {
     cache
         .get(&st.rel)
-        .filter(|c| c.size == st.size && c.mtime == st.mtime)
-        .cloned()
+        .filter(|c| c.file.size == st.size && c.file.mtime == st.mtime && c.ino == st.ino)
+        .map(|c| c.file.clone())
 }
 
 fn hash_stat(root: &Path, st: &Stat, counter: &Counter) -> Result<FileEntry, Skipped> {
@@ -391,7 +409,7 @@ fn hash_stat(root: &Path, st: &Stat, counter: &Counter) -> Result<FileEntry, Ski
 fn entry_for(
     root: &Path,
     rel: &str,
-    cache: &HashMap<String, FileEntry>,
+    cache: &HashMap<String, CacheEntry>,
 ) -> Result<FileEntry, Skipped> {
     let st = stat_entry(root, rel)?;
     match cached(&st, cache) {
@@ -400,20 +418,27 @@ fn entry_for(
     }
 }
 
-fn load_cache(root: &Path) -> HashMap<String, FileEntry> {
+fn load_cache(root: &Path) -> HashMap<String, CacheEntry> {
     fs::read(root.join(STATE_DIR).join(HASH_CACHE))
         .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<FileEntry>>(&b).ok())
+        .and_then(|b| serde_json::from_slice::<Vec<CacheEntry>>(&b).ok())
         .unwrap_or_default()
         .into_iter()
-        .map(|e| (e.path.clone(), e))
+        .map(|e| (e.file.path.clone(), e))
         .collect()
 }
 
-fn save_cache(root: &Path, files: &[FileEntry]) -> Result<()> {
+fn save_cache(root: &Path, files: &[FileEntry], inodes: &HashMap<String, u64>) -> Result<()> {
+    let entries: Vec<CacheEntry> = files
+        .iter()
+        .map(|f| CacheEntry {
+            file: f.clone(),
+            ino: inodes.get(&f.path).copied().unwrap_or(0),
+        })
+        .collect();
     crate::state::write_atomic(
         &root.join(STATE_DIR).join(HASH_CACHE),
-        &serde_json::to_vec(files)?,
+        &serde_json::to_vec(&entries)?,
     )
 }
 
@@ -533,24 +558,46 @@ mod tests {
     }
 
     #[test]
-    fn cache_reuses_hash_when_size_and_mtime_match() {
+    fn cache_reuses_hash_when_size_mtime_and_inode_match() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("x");
         fs::write(&f, "aaaa").unwrap();
         let first = entry_for(d.path(), "x", &HashMap::new()).unwrap();
         assert_eq!(first.hash, blake3::hash(b"aaaa").to_hex().to_string());
 
-        // Same size, mtime restored: the cached (now stale) hash is reused.
+        let ino = fs::metadata(&f).unwrap().ino();
+        let cache = HashMap::from([(
+            "x".to_string(),
+            CacheEntry {
+                file: first.clone(),
+                ino,
+            },
+        )]);
+        // Unchanged: reused.
+        assert_eq!(entry_for(d.path(), "x", &cache).unwrap(), first);
+
+        // Rewritten in place, same size, mtime restored: undetectable, the
+        // cached hash is reused (an accepted limit).
         let mtime = fs::metadata(&f).unwrap().modified().unwrap();
+        let restore = |f: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap()
+        };
         fs::write(&f, "bbbb").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&f)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        let cache = HashMap::from([("x".to_string(), first.clone())]);
+        restore(&f);
         assert_eq!(entry_for(d.path(), "x", &cache).unwrap().hash, first.hash);
+
+        // Replaced by a new file (as rsync does), same size and mtime: re-hashed.
+        let tmp = d.path().join("x.tmp");
+        fs::write(&tmp, "cccc").unwrap();
+        restore(&tmp);
+        fs::rename(&tmp, &f).unwrap();
+        let replaced = entry_for(d.path(), "x", &cache).unwrap();
+        assert_eq!(replaced.hash, blake3::hash(b"cccc").to_hex().to_string());
 
         // Size changes: re-hashed.
         fs::write(&f, "bbbbb").unwrap();

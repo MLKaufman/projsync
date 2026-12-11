@@ -922,7 +922,9 @@ fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) 
     fs::write(&list, &buf).with_context(|| format!("writing {}", list.display()))?;
 
     let mut cmd = Command::new("rsync");
-    cmd.args(["-t", "--partial", "-0"])
+    // -I: we only list files known to differ, so never let rsync's quick
+    // check (same size and mtime) skip one.
+    cmd.args(["-t", "-I", "--partial", "-0"])
         .arg(format!("--files-from={}", list.display()));
     if progress {
         cmd.arg("--progress");

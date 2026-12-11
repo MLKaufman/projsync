@@ -177,3 +177,34 @@ fn repeated_keep_both_does_not_clobber_earlier_copies() {
         assert_eq!(read(root, "data/c.csv"), "local v2");
     }
 }
+
+#[test]
+fn same_size_and_mtime_but_different_content_is_still_copied() {
+    let f = Fixture::new();
+    write(&f.local, "data/a.csv", "base");
+    ok(&f, &["sync", "--yes"]);
+    // Both sides change, same size, and end up with the same mtime.
+    write(&f.local, "data/a.csv", "LLLL");
+    write(&f.remote, "data/a.csv", "RRRR");
+    let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+    for root in [&f.local, &f.remote] {
+        fs::File::options()
+            .write(true)
+            .open(root.join("data/a.csv"))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+    ok(&f, &["sync", "--yes", "--prefer", "remote", "--keep-both"]);
+    assert_eq!(
+        fs::read_to_string(f.local.join("data/a.csv")).unwrap(),
+        "RRRR"
+    );
+    assert_eq!(
+        actions(&f.status())
+            .iter()
+            .filter(|(_, a)| a != "in_sync")
+            .count(),
+        0
+    );
+}
