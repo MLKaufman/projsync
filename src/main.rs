@@ -92,6 +92,15 @@ enum Cmd {
         /// Top of the archived clone
         path: Option<PathBuf>,
     },
+    /// Show what recent runs changed (from .projsync/log)
+    Log {
+        /// How many runs to show
+        #[arg(short = 'n', long, default_value_t = 10)]
+        runs: usize,
+        /// List every file of each run (default: the first 20)
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {
         #[arg(value_enum)]
@@ -176,6 +185,10 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init { remote, force } => init(&remote, force),
         Cmd::Ignore { targets } => ignore(&targets),
+        Cmd::Log { runs, verbose } => {
+            print!("{}", projsync::oplog::show(&here()?, runs, verbose)?);
+            Ok(())
+        }
         Cmd::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -285,12 +298,7 @@ fn transfer(dir: Direction, a: PathTransferArgs) -> Result<()> {
     let scope = scope_of(&root, &a.paths)?;
     let mut opts = sync_opts(a.transfer);
     opts.scope = scope;
-    let name = match dir {
-        Direction::Push => "push",
-        Direction::Pull => "pull",
-        Direction::Both => "sync",
-    };
-    let _lock = projsync::lock::acquire(&root, name)?;
+    let _lock = projsync::lock::acquire(&root, dir.name())?;
     sync::run(&root, &cfg, dir, opts).map(|_| ())
 }
 

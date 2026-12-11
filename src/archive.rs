@@ -122,6 +122,17 @@ pub fn archive(root: &Path, cfg: &Config, opts: ArchiveOpts) -> Result<()> {
     if opts.read_only {
         remote::run_script(&target, "chmod -R a-w .\n", "making the archive read-only")?;
     }
+    let mut log = crate::oplog::Log::start(root, &format!("archive  {}", cfg.remote));
+    log.line(&format!(
+        "verified {} file(s), {}; wrote {ARCHIVE_MANIFEST}{}",
+        archived.files.len(),
+        human_size(archived.total_size()),
+        if opts.read_only {
+            "; made read-only"
+        } else {
+            ""
+        }
+    ));
 
     println!(
         "\nArchived {} file(s), {} to {}{}.",

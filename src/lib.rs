@@ -8,6 +8,7 @@ pub mod git;
 pub mod ignore;
 pub mod lock;
 pub mod manifest;
+pub mod oplog;
 pub mod progress;
 pub mod remote;
 pub mod scope;

@@ -252,3 +252,42 @@ fn refuses_when_the_receiving_side_lacks_space() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(f.remote.join("data/big").exists());
 }
+
+#[test]
+fn runs_are_logged_and_shown_by_projsync_log() {
+    let f = Fixture::new();
+    write(&f.local, "data/a", "a");
+    write(&f.remote, "results/r", "r");
+    ok(&f, &["sync", "--yes"]);
+    fs::remove_file(f.local.join("data/a")).unwrap();
+    ok(&f, &["push", "--yes", "--propagate-deletes"]);
+    ok(&f, &["push", "--yes"]); // nothing to do: not logged
+
+    let o = f.projsync(&f.local, &["log"]);
+    let log = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(
+        log.matches("\n== ").count() + usize::from(log.starts_with("== ")),
+        2,
+        "{log}"
+    );
+    assert!(
+        log.contains("  sync  ") && log.contains("pushed    data/a  (1 B)"),
+        "{log}"
+    );
+    assert!(log.contains("pulled    results/r"), "{log}");
+    assert!(
+        log.contains("  push  ") && log.contains("trashed   on remote: data/a"),
+        "{log}"
+    );
+    assert!(
+        log.contains("done: pushed 0, pulled 0, 0 conflict copies, 1 trashed"),
+        "{log}"
+    );
+
+    let o = f.projsync(&f.local, &["log", "-n", "1"]);
+    let last = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        !last.contains("  sync  ") && last.contains("trashed"),
+        "{last}"
+    );
+}

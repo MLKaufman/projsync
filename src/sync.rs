@@ -14,6 +14,7 @@ use crate::{
     config::{Config, Remote, STATE_DIR},
     diff::{Action, Item},
     manifest::FileEntry,
+    oplog,
     remote::{self, ssh_opts},
     scope::Scope,
     state::{self, BASE_VERSION, Base, BaseEntry},
@@ -37,6 +38,14 @@ pub enum Direction {
 }
 
 impl Direction {
+    /// The command's name: push, pull or sync.
+    pub fn name(self) -> &'static str {
+        match self {
+            Direction::Push => "push",
+            Direction::Pull => "pull",
+            Direction::Both => "sync",
+        }
+    }
     fn pushes(self) -> bool {
         matches!(self, Direction::Push | Direction::Both)
     }
@@ -469,34 +478,73 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
         return Ok(outcome);
     }
 
-    // Conflict copies first: they must exist before anything is overwritten.
-    make_copies(root, cfg, &plan.copies)?;
-
-    // Record the base after each direction succeeds, so a failed pull
-    // doesn't throw away a completed push.
-    let mut applied: Vec<&Transfer> = Vec::new();
-    for (list, push) in [(&plan.push, true), (&plan.pull, false)] {
-        if list.is_empty() {
-            continue;
-        }
-        let paths: Vec<&str> = list.iter().map(|t| t.path.as_str()).collect();
-        rsync(root, cfg, &paths, push, opts.progress)?;
-        applied.extend(list);
-        state::save_base(root, &next_base(&old, &report, &applied, &[]))?;
+    let mut log = oplog::Log::start(
+        root,
+        &format!("{}  {} ↔ {}", dir.name(), hosts.local, cfg.remote),
+    );
+    if !opts.scope.is_all() {
+        log.line(&format!("only under: {}", opts.scope.describe()));
     }
-
-    // Deletions last, and only into a trash folder on that side.
     let mut deleted: Vec<&str> = Vec::new();
-    if !plan.delete_remote.is_empty() {
-        trash_remote(cfg, &plan.delete_remote, &stamp)?;
-        deleted.extend(plan.delete_remote.iter().map(String::as_str));
-        state::save_base(root, &next_base(&old, &report, &applied, &deleted))?;
-    }
-    if !plan.delete_local.is_empty() {
-        trash_local(root, &plan.delete_local, &stamp)?;
-        deleted.extend(plan.delete_local.iter().map(String::as_str));
-        state::save_base(root, &next_base(&old, &report, &applied, &deleted))?;
-    }
+    let result = (|| -> Result<()> {
+        // Conflict copies first: they must exist before anything is overwritten.
+        make_copies(root, cfg, &plan.copies)?;
+        log.lines(
+            plan.copies
+                .iter()
+                .map(|c| format!("copied    on {}: {} -> {}", c.side.name(), c.from, c.to)),
+        );
+
+        // Record the base after each direction succeeds, so a failed pull
+        // doesn't throw away a completed push.
+        let mut applied: Vec<&Transfer> = Vec::new();
+        for (list, push) in [(&plan.push, true), (&plan.pull, false)] {
+            if list.is_empty() {
+                continue;
+            }
+            let paths: Vec<&str> = list.iter().map(|t| t.path.as_str()).collect();
+            rsync(root, cfg, &paths, push, opts.progress)?;
+            applied.extend(list);
+            state::save_base(root, &next_base(&old, &report, &applied, &[]))?;
+            let verb = if push { "pushed" } else { "pulled" };
+            log.lines(
+                list.iter()
+                    .map(|t| format!("{verb}    {}  ({})", t.path, human_size(t.entry.size))),
+            );
+        }
+
+        // Deletions last, and only into a trash folder on that side.
+        if !plan.delete_remote.is_empty() {
+            trash_remote(cfg, &plan.delete_remote, &stamp)?;
+            deleted.extend(plan.delete_remote.iter().map(String::as_str));
+            state::save_base(root, &next_base(&old, &report, &applied, &deleted))?;
+            log.lines(
+                plan.delete_remote
+                    .iter()
+                    .map(|p| format!("trashed   on remote: {p}")),
+            );
+        }
+        if !plan.delete_local.is_empty() {
+            trash_local(root, &plan.delete_local, &stamp)?;
+            deleted.extend(plan.delete_local.iter().map(String::as_str));
+            state::save_base(root, &next_base(&old, &report, &applied, &deleted))?;
+            log.lines(
+                plan.delete_local
+                    .iter()
+                    .map(|p| format!("trashed   on local: {p}")),
+            );
+        }
+        Ok(())
+    })();
+    let summary = format!(
+        "pushed {}, pulled {}, {} conflict copies, {} trashed",
+        plan.push.len(),
+        plan.pull.len(),
+        plan.copies.len(),
+        plan.delete_remote.len() + plan.delete_local.len()
+    );
+    log.finish(&result, &summary);
+    result?;
 
     let mut done = format!(
         "Done: pushed {} file(s), pulled {} file(s), {} conflict copy(ies)",
