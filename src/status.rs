@@ -6,6 +6,7 @@ use crate::{
     git::GitState,
     manifest::{Manifest, Skipped},
     remote, state,
+    trash::{self, TrashRun},
     util::{human_size, list_limit, more_line, short},
 };
 use anyhow::Result;
@@ -22,6 +23,8 @@ pub struct Side {
     pub bytes: u64,
     pub skipped: Vec<Skipped>,
     pub read_only: bool,
+    #[serde(default)]
+    pub trash: Vec<TrashRun>,
 }
 
 impl Side {
@@ -33,6 +36,7 @@ impl Side {
             git: m.git,
             skipped: m.skipped,
             read_only: m.read_only,
+            trash: m.trash,
         }
     }
 }
@@ -230,6 +234,21 @@ pub fn render(r: &Report, verbose: bool) -> String {
         let _ = writeln!(
             o,
             "\nResolve conflicts with `projsync sync` (asks per file), or --prefer local|remote, or --keep-both."
+        );
+    }
+    let trash: Vec<String> = [("local", &r.local), ("remote", &r.remote)]
+        .into_iter()
+        .filter(|(_, s)| !s.trash.is_empty())
+        .map(|(name, s)| {
+            let (files, bytes) = trash::total(&s.trash);
+            format!("{name} {files} file(s), {}", human_size(bytes))
+        })
+        .collect();
+    if !trash.is_empty() {
+        let _ = writeln!(
+            o,
+            "\ntrash: {} (see `projsync trash`; `projsync trash empty` deletes it)",
+            trash.join("; ")
         );
     }
     let (n, bytes) = r.count(Action::InSync);

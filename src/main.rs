@@ -92,6 +92,12 @@ enum Cmd {
         /// Top of the archived clone
         path: Option<PathBuf>,
     },
+    /// List the trash (files moved aside by --propagate-deletes) on both
+    /// sides, or empty it
+    Trash {
+        #[command(subcommand)]
+        action: Option<TrashCmd>,
+    },
     /// Show what recent runs changed (from .projsync/log)
     Log {
         /// How many runs to show
@@ -114,6 +120,9 @@ enum Cmd {
         /// Re-read every file instead of trusting the hash cache
         #[arg(long)]
         rehash: bool,
+        /// Only report the trash (no files are listed or hashed)
+        #[arg(long, hide = true)]
+        trash_only: bool,
         /// Print hashing progress to stderr under this label (default: only
         /// when stderr is a terminal)
         #[arg(long, value_name = "LABEL")]
@@ -121,6 +130,25 @@ enum Cmd {
         /// Top of the clone
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrashCmd {
+    /// Permanently delete trashed files (asks first)
+    Empty {
+        /// Only this machine's trash
+        #[arg(long, conflicts_with = "remote")]
+        local: bool,
+        /// Only the remote's trash
+        #[arg(long)]
+        remote: bool,
+        /// Only runs older than this many days
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -185,6 +213,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init { remote, force } => init(&remote, force),
         Cmd::Ignore { targets } => ignore(&targets),
+        Cmd::Trash { action } => trash(action),
         Cmd::Log { runs, verbose } => {
             print!("{}", projsync::oplog::show(&here()?, runs, verbose)?);
             Ok(())
@@ -228,9 +257,16 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Manifest {
             json,
             rehash,
+            trash_only,
             progress_label,
             path,
         } => {
+            if trash_only {
+                let m = projsync::manifest::trash_only(&git::resolve_root(&path)?)?;
+                serde_json::to_writer(std::io::stdout().lock(), &m)?;
+                println!();
+                return Ok(());
+            }
             let m = remote::local_manifest(
                 &path,
                 rehash,
@@ -476,5 +512,116 @@ remote = {}
     println!(
         "next: commit .projsync.toml and .gitignore, push, pull on the remote, then `projsync status`"
     );
+    Ok(())
+}
+
+fn trash(action: Option<TrashCmd>) -> Result<()> {
+    use projsync::{config::Remote, trash as t};
+    let root = here()?;
+    let cfg = Config::load(&root)?;
+    let local = t::summary(&root)?;
+    let remote = remote::trash_of(&cfg)?;
+    let sides = [
+        ("local", root.display().to_string(), local),
+        ("remote", cfg.remote.clone(), remote.trash),
+    ];
+    let Some(TrashCmd::Empty {
+        local: only_local,
+        remote: only_remote,
+        older_than,
+        yes,
+    }) = action
+    else {
+        for (name, place, runs) in &sides {
+            let (files, bytes) = t::total(runs);
+            if runs.is_empty() {
+                println!("{name:6} ({place}): empty");
+                continue;
+            }
+            println!(
+                "{name:6} ({place}): {} run(s), {files} file(s), {}",
+                runs.len(),
+                human_size(bytes)
+            );
+            for r in runs {
+                println!(
+                    "    {}  {:>6} file(s)  {:>9}",
+                    r.name,
+                    r.files,
+                    human_size(r.bytes)
+                );
+            }
+        }
+        return Ok(());
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let old_enough = |name: &str| match older_than {
+        None => true,
+        // Unknown names are kept when an age is asked for.
+        Some(days) => t::stamp_secs(name).is_some_and(|s| now - s > days as i64 * 86_400),
+    };
+    let mut chosen: Vec<(&str, Vec<String>, u64, u64)> = Vec::new();
+    for (name, _, runs) in &sides {
+        if (*name == "local" && only_remote) || (*name == "remote" && only_local) {
+            continue;
+        }
+        let pick: Vec<&t::TrashRun> = runs.iter().filter(|r| old_enough(&r.name)).collect();
+        if pick.is_empty() {
+            continue;
+        }
+        let files = pick.iter().map(|r| r.files).sum();
+        let bytes = pick.iter().map(|r| r.bytes).sum();
+        chosen.push((
+            name,
+            pick.iter().map(|r| r.name.clone()).collect(),
+            files,
+            bytes,
+        ));
+    }
+    if chosen.is_empty() {
+        println!("Nothing to delete.");
+        return Ok(());
+    }
+    if remote.read_only && chosen.iter().any(|c| c.0 == "remote") {
+        bail!(
+            "the remote {} is read-only; its trash can't be emptied",
+            cfg.remote
+        );
+    }
+    for (name, runs, files, bytes) in &chosen {
+        println!(
+            "{name}: {} run(s), {files} file(s), {}: {}",
+            runs.len(),
+            human_size(*bytes),
+            runs.join(", ")
+        );
+    }
+    if !yes && !sync::confirm("PERMANENTLY delete these files?")? {
+        println!("Aborted; nothing deleted.");
+        return Ok(());
+    }
+    let _lock = projsync::lock::acquire(&root, "trash empty")?;
+    for (name, runs, files, bytes) in &chosen {
+        let target = if *name == "local" {
+            Remote::Local(root.clone())
+        } else {
+            remote::resolve(&cfg.remote)?
+        };
+        t::empty(&target, runs)?;
+        let mut log = projsync::oplog::Log::start(&root, &format!("trash empty  {name}"));
+        log.line(&format!(
+            "deleted {} run(s), {files} file(s), {}: {}",
+            runs.len(),
+            human_size(*bytes),
+            runs.join(", ")
+        ));
+        println!(
+            "Deleted {files} file(s), {} from the {name} trash.",
+            human_size(*bytes)
+        );
+    }
     Ok(())
 }

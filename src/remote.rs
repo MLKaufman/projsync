@@ -70,36 +70,16 @@ pub fn manifest_of(
         Remote::Local(p) => local_manifest(&p, rehash, progress.then_some("remote"))
             .with_context(|| format!("building manifest of remote {}", p.display()))?,
         Remote::Ssh { host, path } => {
-            // remote_bin is left unquoted on purpose so `~/bin/projsync` expands.
-            // ssh gives the remote no terminal, so ask for progress explicitly;
-            // its stderr comes straight through to ours.
-            let cmd = format!(
-                "{remote_bin} manifest --json{}{} {}",
+            let flags = format!(
+                "{}{}",
                 if rehash { " --rehash" } else { "" },
                 if progress {
                     " --progress-label remote"
                 } else {
                     ""
-                },
-                shell_quote(&path)
+                }
             );
-            let out = Command::new("ssh")
-                .args(ssh_opts())
-                .arg(&host)
-                .arg(&cmd)
-                .stdin(Stdio::inherit()) // Duo prompt
-                .stderr(Stdio::inherit())
-                .output()
-                .context("running ssh")?;
-            if !out.status.success() {
-                bail!(
-                    "`ssh {host} {cmd}` failed ({}). Is projsync installed on {host}? \
-                     If it is not on the non-interactive PATH, set remote_bin in .projsync.toml.",
-                    out.status
-                );
-            }
-            serde_json::from_slice(&out.stdout)
-                .with_context(|| format!("parsing manifest JSON from {host}"))?
+            ssh_manifest(&host, &path, remote_bin, &flags)?
         }
     };
     if m.version != MANIFEST_VERSION {
@@ -113,6 +93,46 @@ pub fn manifest_of(
 }
 
 /// Run a POSIX sh script with the remote clone root as working directory.
+/// The trash of the configured remote (cheap: no files are listed).
+pub fn trash_of(cfg: &Config) -> Result<Manifest> {
+    let m = match Remote::parse(&cfg.remote)? {
+        Remote::Local(p) => manifest::trash_only(&git::resolve_root(&p)?)?,
+        Remote::Ssh { host, path } => ssh_manifest(&host, &path, &cfg.remote_bin, " --trash-only")?,
+    };
+    if m.version != MANIFEST_VERSION {
+        bail!(
+            "remote projsync speaks manifest version {}, this one speaks {MANIFEST_VERSION}",
+            m.version
+        );
+    }
+    Ok(m)
+}
+
+/// `ssh host "<remote_bin> manifest --json<flags> <path>"`.
+fn ssh_manifest(host: &str, path: &str, remote_bin: &str, flags: &str) -> Result<Manifest> {
+    // remote_bin is left unquoted on purpose so `~/bin/projsync` expands.
+    // ssh gives the remote no terminal, so progress is asked for explicitly
+    // (in flags); its stderr comes straight through to ours.
+    let cmd = format!("{remote_bin} manifest --json{flags} {}", shell_quote(path));
+    let out = Command::new("ssh")
+        .args(ssh_opts())
+        .arg(host)
+        .arg(&cmd)
+        .stdin(Stdio::inherit()) // Duo prompt
+        .stderr(Stdio::inherit())
+        .output()
+        .context("running ssh")?;
+    if !out.status.success() {
+        bail!(
+            "`ssh {host} {cmd}` failed ({}). Is projsync installed on {host}? \
+             If it is not on the non-interactive PATH, set remote_bin in .projsync.toml.",
+            out.status
+        );
+    }
+    serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("parsing manifest JSON from {host}"))
+}
+
 /// Free space (bytes) on the file system holding the clone, from `df -Pk`.
 /// Quotas that df doesn't see aren't counted.
 pub fn free_bytes(remote: &Remote) -> Result<u64> {

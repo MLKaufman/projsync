@@ -110,6 +110,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
 | `restore <remote> <dir> [--only PATH]...` | `git clone` the repo the archive came from (its `origin`), then `pull` the data (`--only`: just those folders; `projsync pull` gets the rest later). Works on read-only archives. |
 | `verify [path]` / `verify --remote` | Re-read every file listed in `MANIFEST.blake3` and report any that changed, went missing or can't be read; also lists files added since the archive was written. Read-only, so it works on sealed archives. `--remote` verifies this project's remote from your machine. |
+| `trash` / `trash empty [--local\|--remote] [--older-than DAYS]` | List what `--propagate-deletes` moved aside on each side, or delete it permanently (asks first). |
 | `log [-n N] [-v]` | What the last N runs (default 10) changed: every file pushed, pulled, copied or trashed, and whether the run finished. |
 | `completions <shell>` | Print a tab-completion script (see Install). |
 | `manifest [--json] [--rehash] [path]` | List ignored files with hashes (what status runs over ssh). |
@@ -162,8 +163,12 @@ on one side since the last sync, and unchanged on the other, is **moved** to
 removed). Renaming or reorganising folders then moves data on the HPC instead
 of duplicating it. A file deleted on one side but edited on the other is kept.
 `push` only applies local deletions, `pull` only remote ones. `archive` never
-deletes, and a read-only archive is never changed. Empty the trash yourself:
-`rm -rf .projsync/trash` on that side.
+deletes, and a read-only archive is never changed.
+
+`status` shows how much is in the trash. `projsync trash` lists it on both
+sides, run by run; `projsync trash empty` deletes it permanently after asking
+(`--local` or `--remote` for one side, `--older-than DAYS` to keep recent
+runs).
 
 ### Log
 

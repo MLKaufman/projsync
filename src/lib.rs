@@ -15,5 +15,6 @@ pub mod scope;
 pub mod state;
 pub mod status;
 pub mod sync;
+pub mod trash;
 pub mod util;
 pub mod verify;

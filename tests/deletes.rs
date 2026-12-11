@@ -151,3 +151,52 @@ fn status_suggests_the_flag() {
     assert!(text.contains("deleted locally (not propagated)"), "{text}");
     assert!(text.contains("projsync sync --propagate-deletes"), "{text}");
 }
+
+#[test]
+fn trash_is_listed_shown_in_status_and_emptied() {
+    let f = synced();
+    fs::remove_file(f.local.join("data/keep.txt")).unwrap();
+    ok(&f, &["push", "--yes", "--propagate-deletes"]);
+    fs::remove_file(f.remote.join("data/old/a.txt")).unwrap();
+    ok(&f, &["pull", "--yes", "--propagate-deletes"]);
+
+    let st = ok(&f, &["status"]);
+    assert!(
+        st.contains("trash: local 1 file(s), 1 B; remote 1 file(s), 1 B"),
+        "{st}"
+    );
+
+    let list = ok(&f, &["trash"]);
+    assert!(
+        list.contains("local ") && list.contains("remote") && list.contains("1 run(s), 1 file(s)"),
+        "{list}"
+    );
+
+    // Without a terminal, emptying needs --yes.
+    let (good, _, err) = run(&f, &["trash", "empty"]);
+    assert!(!good && err.contains("--yes"), "{err}");
+
+    // Nothing is older than a day yet.
+    let out = ok(&f, &["trash", "empty", "--older-than", "1", "--yes"]);
+    assert!(out.contains("Nothing to delete"), "{out}");
+
+    let out = ok(&f, &["trash", "empty", "--remote", "--yes"]);
+    assert!(
+        out.contains("Deleted 1 file(s), 1 B from the remote trash"),
+        "{out}"
+    );
+    assert!(!f.remote.join(".projsync/trash").exists());
+    assert!(
+        f.local.join(".projsync/trash").exists(),
+        "--remote leaves local alone"
+    );
+
+    ok(&f, &["trash", "empty", "--yes"]);
+    assert!(!f.local.join(".projsync/trash").exists());
+    assert!(ok(&f, &["trash"]).contains("empty"));
+    let log = ok(&f, &["log"]);
+    assert!(
+        log.contains("trash empty  remote") && log.contains("trash empty  local"),
+        "{log}"
+    );
+}

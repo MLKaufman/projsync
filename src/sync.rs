@@ -815,7 +815,7 @@ fn ask(item: &Item, dir: Direction, sticky: &mut Option<char>) -> Result<Resolut
     }
 }
 
-fn confirm(question: &str) -> Result<bool> {
+pub fn confirm(question: &str) -> Result<bool> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
         bail!("stdin is not a terminal; pass --yes to proceed without confirmation");
@@ -980,6 +980,7 @@ mod tests {
             files: 0,
             bytes: 0,
             read_only: false,
+            trash: vec![],
             skipped: skipped
                 .iter()
                 .map(|p| Skipped {

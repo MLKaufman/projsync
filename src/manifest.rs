@@ -5,6 +5,7 @@ use crate::{
     git,
     git::GitState,
     progress::{self, Counter},
+    trash::{self, TrashRun},
 };
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -46,6 +47,29 @@ pub struct Manifest {
     /// The clone root is not writable (e.g. sealed by `archive --read-only`).
     #[serde(default)]
     pub read_only: bool,
+    /// Runs in `.projsync/trash/` (deleted by --propagate-deletes).
+    #[serde(default)]
+    pub trash: Vec<TrashRun>,
+}
+
+/// Just the trash and read-only flag of a clone, without listing its files
+/// (`manifest --trash-only`).
+pub fn trash_only(root: &Path) -> Result<Manifest> {
+    Ok(Manifest {
+        version: MANIFEST_VERSION,
+        root: root.display().to_string(),
+        git: GitState::default(),
+        files: Vec::new(),
+        skipped: Vec::new(),
+        read_only: is_read_only(root),
+        trash: trash::summary(root)?,
+    })
+}
+
+fn is_read_only(root: &Path) -> bool {
+    fs::metadata(root)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false)
 }
 
 impl Manifest {
@@ -306,9 +330,9 @@ pub fn build(
         git,
         files,
         skipped,
-        read_only: fs::metadata(root)
-            .map(|m| m.permissions().readonly())
-            .unwrap_or(false),
+        read_only: is_read_only(root),
+        // Best effort: an unreadable trash isn't worth failing a sync over.
+        trash: trash::summary(root).unwrap_or_default(),
     })
 }
 
