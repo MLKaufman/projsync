@@ -13,7 +13,7 @@ All four original milestones are done (manifest+status, push/pull, conflicts,
 archive/restore), plus: `ignore`, `verify`, hashing progress, pruning of
 excluded folders, a run lock, `--propagate-deletes`, shell completions,
 shortened plans (`-v`), partial sync (`[paths...]`, `restore --only`), a
-free-space check, an operation log (`log`), and `trash` / `trash empty`.
+free-space check (`--check-space`, opt-in), an operation log (`log`), and `trash` / `trash empty`.
 
 **Never run against a real HPC yet.** Every test uses a local-path "remote".
 Untested for real: ssh + ControlMaster/Duo, macOS openrsync talking to
@@ -67,7 +67,7 @@ trash [empty] | log | completions | manifest
    l==base → remote changed (pull / deleted remotely); r==base → push /
    deleted locally; otherwise conflict, except delete-vs-edit → keep the edit.
 5. Plan (sync::build_plan, limited to the scope) → read-only guard → free
-   space check (df, unless --no-space-check) → confirm → conflict copies →
+   space check (df, only with --check-space) → confirm → conflict copies →
    rsync push → rsync pull → deletions (trash). base.json is saved, and the
    step appended to .projsync/log, after each step that succeeds.
 6. rsync: `-t --partial -0 --files-from` over the shared ssh connection.

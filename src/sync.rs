@@ -105,8 +105,8 @@ pub struct Opts {
     pub verbose: bool,
     /// Only transfer/delete under these paths (default: everything).
     pub scope: Scope,
-    /// Don't compare the transfer size with free space (df) first.
-    pub no_space_check: bool,
+    /// Compare the transfer size with free space (df) before copying.
+    pub check_space: bool,
 }
 
 /// One file to copy, with the content it will have (for the base).
@@ -460,7 +460,7 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
         );
     }
 
-    if !opts.no_space_check {
+    if opts.check_space {
         check_space(root, cfg, &report, &plan)?;
     }
 
@@ -606,7 +606,7 @@ fn check_space(root: &Path, cfg: &Config, report: &Report, plan: &Plan) -> Resul
             Ok(free) if need > free => bail!(
                 "not enough free space on the {} side: this needs about {}, {} is free.\n\
                  Free up space, transfer part of it (e.g. `projsync push results/`), \
-                 or use --no-space-check if df is wrong about this file system.",
+                 or leave out --check-space if df is wrong about this file system.",
                 dest.name(),
                 human_size(need),
                 human_size(free)

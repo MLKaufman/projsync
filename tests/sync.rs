@@ -239,7 +239,7 @@ fn refuses_when_the_receiving_side_lacks_space() {
         args.extend(extra);
         f.projsync_env(&f.local, &args, &[("PROJSYNC_FAKE_FREE_BYTES", "1000")])
     };
-    let o = push(&[]);
+    let o = push(&["--check-space"]);
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
@@ -248,7 +248,8 @@ fn refuses_when_the_receiving_side_lacks_space() {
     );
     assert!(!f.remote.join("data/big").exists());
 
-    let o = push(&["--no-space-check"]);
+    // Off by default.
+    let o = push(&[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(f.remote.join("data/big").exists());
 }

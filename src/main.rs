@@ -172,9 +172,9 @@ struct TransferArgs {
     /// List every file in the plan (default: the first 20 per section)
     #[arg(short, long)]
     verbose: bool,
-    /// Don't check free space (df) on the receiving side first
+    /// Before copying, check (with df) that the receiving side has room
     #[arg(long)]
-    no_space_check: bool,
+    check_space: bool,
     /// Resolve conflicts with this side's version (the other is overwritten
     /// unless --keep-both)
     #[arg(long, value_enum)]
@@ -350,7 +350,7 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
         propagate_deletes: a.propagate_deletes,
         verbose: a.verbose,
         scope: Scope::all(),
-        no_space_check: a.no_space_check,
+        check_space: a.check_space,
     }
 }
 
