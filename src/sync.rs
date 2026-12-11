@@ -89,6 +89,8 @@ pub struct Opts {
     pub prefer: Option<Side>,
     /// Conflicts: keep the losing version as a conflict copy.
     pub keep_both: bool,
+    /// Apply one-sided deletions (moving files to `.projsync/trash/`).
+    pub propagate_deletes: bool,
 }
 
 /// One file to copy, with the content it will have (for the base).
@@ -131,11 +133,21 @@ pub struct Plan {
     pub pull: Vec<Transfer>,
     pub copies: Vec<ConflictCopy>,
     pub decisions: Vec<Decision>,
+    /// Deleted locally since the last sync → move to the remote's trash.
+    pub delete_remote: Vec<String>,
+    /// Deleted on the remote since the last sync → move to the local trash.
+    pub delete_local: Vec<String>,
+    /// Deletions this command could apply but won't (no --propagate-deletes).
+    pub unpropagated: usize,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.push.is_empty() && self.pull.is_empty() && self.copies.is_empty()
+        self.push.is_empty()
+            && self.pull.is_empty()
+            && self.copies.is_empty()
+            && self.delete_remote.is_empty()
+            && self.delete_local.is_empty()
     }
 }
 
@@ -239,6 +251,7 @@ pub fn build_plan(
     report: &Report,
     dir: Direction,
     hosts: &Hosts,
+    propagate_deletes: bool,
     mut decide: impl FnMut(&Item) -> Result<Resolution>,
 ) -> Result<Plan> {
     let mut taken: HashSet<String> = report
@@ -314,6 +327,20 @@ pub fn build_plan(
                     copy,
                 });
             }
+            Action::DeletedLocally if dir.pushes() => {
+                if propagate_deletes {
+                    plan.delete_remote.push(i.path.clone());
+                } else {
+                    plan.unpropagated += 1;
+                }
+            }
+            Action::DeletedRemotely if dir.pulls() => {
+                if propagate_deletes {
+                    plan.delete_local.push(i.path.clone());
+                } else {
+                    plan.unpropagated += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -363,7 +390,7 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
     let strategy = opts.prefer.is_some() || opts.keep_both;
     let interactive = !strategy && !opts.yes && io::stdin().is_terminal();
     let mut sticky: Option<char> = None;
-    let plan = build_plan(&report, dir, &hosts, |item| {
+    let plan = build_plan(&report, dir, &hosts, opts.propagate_deletes, |item| {
         if interactive {
             ask(item, dir, &mut sticky)
         } else {
@@ -384,15 +411,20 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
     };
 
     if plan.is_empty() {
-        state::save_base(root, &next_base(&old, &report, &[]))?;
+        state::save_base(root, &next_base(&old, &report, &[], &[]))?;
         println!("Nothing to transfer.");
         if skipped > 0 {
             eprintln!("{}", skip_note(skipped));
         }
+        if plan.unpropagated > 0 {
+            eprintln!("{}", deletes_note(plan.unpropagated));
+        }
         return Ok(outcome);
     }
 
-    let writes_remote = !plan.push.is_empty() || plan.copies.iter().any(|c| c.side == Side::Remote);
+    let writes_remote = !plan.push.is_empty()
+        || !plan.delete_remote.is_empty()
+        || plan.copies.iter().any(|c| c.side == Side::Remote);
     if report.remote.read_only && writes_remote {
         bail!(
             "the remote {} is read-only (sealed by `projsync archive --read-only`?); \
@@ -401,9 +433,13 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
         );
     }
 
-    print!("{}", render_plan(&plan));
+    let stamp = trash_stamp();
+    print!("{}", render_plan(&plan, &stamp));
     if skipped > 0 {
         eprintln!("{}\n", skip_note(skipped));
+    }
+    if plan.unpropagated > 0 {
+        eprintln!("{}\n", deletes_note(plan.unpropagated));
     }
     if !opts.yes && !confirm("Proceed?")? {
         println!("Aborted; nothing transferred.");
@@ -424,15 +460,96 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
         let paths: Vec<&str> = list.iter().map(|t| t.path.as_str()).collect();
         rsync(root, cfg, &paths, push, opts.progress)?;
         applied.extend(list);
-        state::save_base(root, &next_base(&old, &report, &applied))?;
+        state::save_base(root, &next_base(&old, &report, &applied, &[]))?;
     }
-    println!(
-        "Done: pushed {} file(s), pulled {} file(s), {} conflict copy(ies).",
+
+    // Deletions last, and only into a trash folder on that side.
+    let mut deleted: Vec<&str> = Vec::new();
+    if !plan.delete_remote.is_empty() {
+        trash_remote(cfg, &plan.delete_remote, &stamp)?;
+        deleted.extend(plan.delete_remote.iter().map(String::as_str));
+        state::save_base(root, &next_base(&old, &report, &applied, &deleted))?;
+    }
+    if !plan.delete_local.is_empty() {
+        trash_local(root, &plan.delete_local, &stamp)?;
+        deleted.extend(plan.delete_local.iter().map(String::as_str));
+        state::save_base(root, &next_base(&old, &report, &applied, &deleted))?;
+    }
+
+    let mut done = format!(
+        "Done: pushed {} file(s), pulled {} file(s), {} conflict copy(ies)",
         plan.push.len(),
         plan.pull.len(),
         plan.copies.len()
     );
+    if !deleted.is_empty() {
+        done += &format!(", {} file(s) moved to trash", deleted.len());
+    }
+    println!("{done}.");
     Ok(outcome)
+}
+
+fn deletes_note(n: usize) -> String {
+    format!(
+        "{n} file(s) deleted on one side since the last sync were not deleted on the other. \
+         Use --propagate-deletes to apply that (files go to {STATE_DIR}/{TRASH_DIR}/ on that side)."
+    )
+}
+
+/// Per-side trash folder inside STATE_DIR (never synced).
+pub const TRASH_DIR: &str = "trash";
+
+/// `2026-12-10_201338` (UTC), one folder per run.
+fn trash_stamp() -> String {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    fmt_time(ns)
+        .trim_end_matches(" UTC")
+        .replace(' ', "_")
+        .replace(':', "")
+}
+
+fn trash_rel(stamp: &str, path: &str) -> String {
+    format!("{STATE_DIR}/{TRASH_DIR}/{stamp}/{path}")
+}
+
+/// Move `paths` into this clone's trash, removing folders left empty.
+fn trash_local(root: &Path, paths: &[String], stamp: &str) -> Result<()> {
+    for p in paths {
+        let src = root.join(p);
+        if fs::symlink_metadata(&src).is_err() {
+            continue; // already gone
+        }
+        let dst = root.join(trash_rel(stamp, p));
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::rename(&src, &dst)
+            .with_context(|| format!("moving {} to {}", src.display(), dst.display()))?;
+        let mut dir = Path::new(p).parent();
+        while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            if fs::remove_dir(root.join(d)).is_err() {
+                break; // not empty
+            }
+            dir = d.parent();
+        }
+    }
+    Ok(())
+}
+
+/// The same on the remote, as one sh script.
+fn trash_remote(cfg: &Config, paths: &[String], stamp: &str) -> Result<()> {
+    let mut script = String::new();
+    for p in paths {
+        let (src, dst) = (shell_quote(p), shell_quote(&trash_rel(stamp, p)));
+        script += &format!(
+            "if [ -e {src} ] || [ -L {src} ]; then mkdir -p -- \"$(dirname -- {dst})\" && mv -- {src} {dst} && {{ rmdir -p -- \"$(dirname -- {src})\" 2>/dev/null || true; }}; fi\n"
+        );
+    }
+    remote::run_script(
+        &remote::resolve(&cfg.remote)?,
+        &script,
+        "moving deleted files to the trash",
+    )
 }
 
 fn skip_note(n: usize) -> String {
@@ -441,7 +558,7 @@ fn skip_note(n: usize) -> String {
     )
 }
 
-fn render_plan(plan: &Plan) -> String {
+fn render_plan(plan: &Plan, stamp: &str) -> String {
     let mut s = String::new();
     for (title, list) in [
         ("push (local → remote)", &plan.push),
@@ -454,6 +571,23 @@ fn render_plan(plan: &Plan) -> String {
         s += &format!("{title}: {} file(s), {}\n", list.len(), human_size(total));
         for t in list {
             s += &format!("    {}  ({})\n", t.path, human_size(t.entry.size));
+        }
+        s += "\n";
+    }
+    for (title, list) in [
+        ("delete on remote", &plan.delete_remote),
+        ("delete locally", &plan.delete_local),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        s += &format!(
+            "{title}: {} file(s), moved to {} on that side\n",
+            list.len(),
+            trash_rel(stamp, "")
+        );
+        for p in list {
+            s += &format!("    {p}\n");
         }
         s += "\n";
     }
@@ -560,7 +694,7 @@ fn confirm(question: &str) -> Result<bool> {
 /// The base after a run: in-sync files and applied transfers take their new
 /// content; other paths keep their old entry. Paths gone from both sides are
 /// dropped; paths skipped on either side are kept as they were.
-pub fn next_base(old: &Base, report: &Report, applied: &[&Transfer]) -> Base {
+pub fn next_base(old: &Base, report: &Report, applied: &[&Transfer], deleted: &[&str]) -> Base {
     let keep: HashSet<&str> = report
         .items
         .iter()
@@ -586,6 +720,9 @@ pub fn next_base(old: &Base, report: &Report, applied: &[&Transfer]) -> Base {
     }
     for t in applied {
         files.insert(t.path.clone(), t.entry.clone());
+    }
+    for p in deleted {
+        files.remove(*p);
     }
     Base {
         version: BASE_VERSION,
@@ -809,7 +946,7 @@ mod tests {
             ],
             &[],
         );
-        let plan = build_plan(&r, Direction::Both, &hosts(), |_| {
+        let plan = build_plan(&r, Direction::Both, &hosts(), false, |_| {
             Ok(Resolution::KeepBoth(Side::Local))
         })
         .unwrap();
@@ -828,7 +965,7 @@ mod tests {
         );
 
         // push: the copy stays on the remote; nothing is pulled.
-        let plan = build_plan(&r, Direction::Push, &hosts(), |_| {
+        let plan = build_plan(&r, Direction::Push, &hosts(), false, |_| {
             Ok(Resolution::KeepBoth(Side::Local))
         })
         .unwrap();
@@ -838,12 +975,15 @@ mod tests {
 
         // A command can't apply a version it isn't allowed to write.
         assert!(
-            build_plan(&r, Direction::Push, &hosts(), |_| Ok(Resolution::Win(
-                Side::Remote
-            )))
+            build_plan(&r, Direction::Push, &hosts(), false, |_| Ok(
+                Resolution::Win(Side::Remote)
+            ))
             .is_err()
         );
-        let plan = build_plan(&r, Direction::Pull, &hosts(), |_| Ok(Resolution::Skip)).unwrap();
+        let plan = build_plan(&r, Direction::Pull, &hosts(), false, |_| {
+            Ok(Resolution::Skip)
+        })
+        .unwrap();
         assert_eq!(paths(&plan.pull), [("q", "q")]);
         assert_eq!(plan.decisions[0].resolution, Resolution::Skip);
     }
@@ -874,7 +1014,7 @@ mod tests {
             path: "push".into(),
             entry: be("p"),
         };
-        let b = next_base(&old, &r, &[&pushed]);
+        let b = next_base(&old, &r, &[&pushed], &[]);
         let got: Vec<(&str, &str)> = b
             .files
             .iter()

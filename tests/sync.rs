@@ -168,3 +168,34 @@ fn asks_for_confirmation_without_yes() {
     assert!(!f.remote.join("data/a").exists());
     assert!(!projsync::state::base_path(&f.local).exists());
 }
+
+#[test]
+fn a_second_run_is_refused_while_one_holds_the_lock() {
+    let f = Fixture::new();
+    write(&f.local, "data/a", "a");
+    // Pretend a live projsync (this test process) is running here.
+    let lock = projsync::lock::lock_path(&f.local);
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let info = serde_json::json!({
+        "pid": std::process::id(),
+        "host": projsync::sync::local_host_label(),
+        "command": "archive",
+        "started": 0,
+    });
+    fs::write(&lock, info.to_string()).unwrap();
+
+    let out = f.projsync(&f.local, &["push", "--yes"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("another projsync is running on this clone: `archive`"),
+        "{err}"
+    );
+    assert!(!f.remote.join("data/a").exists());
+    assert!(lock.exists(), "someone else's lock is left alone");
+
+    fs::remove_file(&lock).unwrap();
+    ok(&f, &["push", "--yes"]);
+    assert!(f.remote.join("data/a").exists());
+    assert!(!lock.exists(), "released after the run");
+}

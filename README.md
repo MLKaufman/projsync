@@ -95,7 +95,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 |---|---|
 | `ignore <path or pattern>...` | Stop projsync syncing something: adds it to `exclude` in `.projsync.toml`, keeping the file's comments and layout. An existing path is anchored to its location (`/analysis/.venv/`); anything else is a pattern (`.venv`, `*.log`) matching at any depth. `.gitignore` is not changed; it notes when a path isn't git-ignored or is tracked by git. |
 | `status [--json] [-v]` | Read-only: what push/pull would do, conflicts, git problems, untracked-but-not-ignored files (synced by nobody). |
-| `push` / `pull` / `sync` | Copy one-sided changes with rsync. Shows the plan and asks first (`--yes` skips). `--progress` for rsync progress. |
+| `push` / `pull` / `sync` | Copy one-sided changes with rsync. Shows the plan and asks first (`--yes` skips). `--progress` for rsync progress; `--propagate-deletes` to apply deletions (see below). |
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
 | `restore <remote> <dir>` | `git clone` the repo the archive came from (its `origin`), then `pull` the data. Works on read-only archives. |
 | `verify [path]` / `verify --remote` | Re-read every file listed in `MANIFEST.blake3` and report any that changed, went missing or can't be read; also lists files added since the archive was written. Read-only, so it works on sealed archives. `--remote` verifies this project's remote from your machine. |
@@ -122,8 +122,24 @@ A file changed differently on both sides since the last sync:
 
 ### Deletions
 
-Deleting a file on one side is **not** propagated; `status` lists it as
-"deleted locally/on remote". The archive only grows.
+By default, deleting a file on one side is **not** applied to the other;
+`status` lists it as "deleted locally/on remote", and the archive only grows.
+
+`--propagate-deletes` (on `push`, `pull`, `sync`) applies them: a file deleted
+on one side since the last sync, and unchanged on the other, is **moved** to
+`.projsync/trash/<date>_<time>/` on the other side (folders left empty are
+removed). Renaming or reorganising folders then moves data on the HPC instead
+of duplicating it. A file deleted on one side but edited on the other is kept.
+`push` only applies local deletions, `pull` only remote ones. `archive` never
+deletes, and a read-only archive is never changed. Empty the trash yourself:
+`rm -rf .projsync/trash` on that side.
+
+### One run at a time
+
+`push`, `pull`, `sync`, `archive` and `restore` take a lock
+(`.projsync/lock`), so a second run on the same clone stops with a message
+naming the one in progress. A lock left by a crashed or interrupted run on the
+same machine is cleared automatically.
 
 ## How it works
 

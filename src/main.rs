@@ -118,6 +118,10 @@ struct TransferArgs {
     /// remote for pull, newer for sync
     #[arg(long)]
     keep_both: bool,
+    /// Apply deletions: a file deleted on one side since the last sync (and
+    /// unchanged on the other) is moved to .projsync/trash/ on the other side
+    #[arg(long)]
+    propagate_deletes: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -193,8 +197,14 @@ fn run(cli: Cli) -> Result<()> {
             transfer,
             read_only,
         } => {
+            if transfer.propagate_deletes {
+                bail!(
+                    "archive never deletes; run `projsync sync --propagate-deletes` first if you want deletions applied"
+                );
+            }
             let root = here()?;
             let cfg = Config::load(&root)?;
+            let _lock = projsync::lock::acquire(&root, "archive")?;
             let opts = archive::ArchiveOpts {
                 sync: sync_opts(transfer),
                 read_only,
@@ -213,6 +223,12 @@ fn run(cli: Cli) -> Result<()> {
 fn transfer(dir: Direction, a: TransferArgs) -> Result<()> {
     let root = here()?;
     let cfg = Config::load(&root)?;
+    let name = match dir {
+        Direction::Push => "push",
+        Direction::Pull => "pull",
+        Direction::Both => "sync",
+    };
+    let _lock = projsync::lock::acquire(&root, name)?;
     sync::run(&root, &cfg, dir, sync_opts(a)).map(|_| ())
 }
 
@@ -225,6 +241,7 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
             PreferArg::Remote => Side::Remote,
         }),
         keep_both: a.keep_both,
+        propagate_deletes: a.propagate_deletes,
     }
 }
 

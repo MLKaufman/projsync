@@ -194,6 +194,7 @@ pub fn restore(remote_spec: &str, dir: &Path, remote_bin: &str, opts: sync::Opts
     let cfg = Config::load(&root)?;
 
     println!("\n== 2/2 pull data from {remote_spec}");
+    let _lock = crate::lock::acquire(&root, "restore")?;
     sync::run(&root, &cfg, Direction::Pull, opts)?;
     Ok(())
 }

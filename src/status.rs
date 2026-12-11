@@ -218,6 +218,12 @@ pub fn render(r: &Report, verbose: bool) -> String {
             };
         }
     }
+    if r.count(Action::DeletedLocally).0 + r.count(Action::DeletedRemotely).0 > 0 {
+        let _ = writeln!(
+            o,
+            "\nApply deletions with `projsync sync --propagate-deletes` (files go to .projsync/trash/ on the other side)."
+        );
+    }
     if r.count(Action::Conflict).0 > 0 {
         let _ = writeln!(
             o,

@@ -6,6 +6,7 @@ pub mod config;
 pub mod diff;
 pub mod git;
 pub mod ignore;
+pub mod lock;
 pub mod manifest;
 pub mod progress;
 pub mod remote;
