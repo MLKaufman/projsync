@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::{collections::HashMap, path::Path, process::Command};
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ArchiveOpts {
     pub sync: sync::Opts,
     /// chmod -R a-w the remote clone when done.

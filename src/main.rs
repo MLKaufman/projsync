@@ -3,7 +3,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use projsync::{
     archive,
     config::{CONFIG_FILE, Config, Remote, STATE_DIR},
-    git, remote, status,
+    git, remote,
+    scope::Scope,
+    status,
     sync::{self, Direction, Side},
     util::human_size,
 };
@@ -37,6 +39,8 @@ enum Cmd {
     },
     /// Show what push/pull would transfer (read-only)
     Status {
+        /// Only show these files or folders (relative to here)
+        paths: Vec<String>,
         /// Machine-readable output
         #[arg(long)]
         json: bool,
@@ -46,11 +50,11 @@ enum Cmd {
         verbose: bool,
     },
     /// Copy files changed or added locally to the remote
-    Push(TransferArgs),
+    Push(PathTransferArgs),
     /// Copy files changed or added on the remote to here
-    Pull(TransferArgs),
+    Pull(PathTransferArgs),
     /// Push and pull
-    Sync(TransferArgs),
+    Sync(PathTransferArgs),
     /// Sync, verify the remote copy byte for byte, write MANIFEST.blake3 there
     Archive {
         #[command(flatten)]
@@ -68,6 +72,10 @@ enum Cmd {
         /// Command that runs projsync on the remote
         #[arg(long, default_value = "projsync")]
         remote_bin: String,
+        /// Only pull these files or folders (paths inside the project;
+        /// repeatable). Pull the rest later with `projsync pull`
+        #[arg(long, value_name = "PATH")]
+        only: Vec<String>,
         #[command(flatten)]
         transfer: TransferArgs,
     },
@@ -105,6 +113,15 @@ enum Cmd {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+}
+
+#[derive(clap::Args)]
+struct PathTransferArgs {
+    #[command(flatten)]
+    transfer: TransferArgs,
+    /// Only transfer these files or folders (relative to here; they need not
+    /// exist on this side). Default: the whole project
+    paths: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -170,10 +187,21 @@ fn run(cli: Cli) -> Result<()> {
             progress_label,
             path,
         } => verify(remote, progress_label, path),
-        Cmd::Status { json, verbose } => {
+        Cmd::Status {
+            paths,
+            json,
+            verbose,
+        } => {
             let root = here()?;
             let cfg = Config::load(&root)?;
-            let report = status::compute(&root, &cfg)?;
+            let scope = scope_of(&root, &paths)?;
+            let mut report = status::compute(&root, &cfg)?;
+            if !scope.is_all() {
+                report.items.retain(|i| scope.contains(&i.path));
+                if !json {
+                    println!("(only under: {})", scope.describe());
+                }
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -233,21 +261,34 @@ fn run(cli: Cli) -> Result<()> {
             remote,
             dir,
             remote_bin,
+            only,
             transfer,
-        } => archive::restore(&remote, &dir, &remote_bin, sync_opts(transfer)),
+        } => {
+            let mut opts = sync_opts(transfer);
+            opts.scope = Scope::from_repo_paths(&only)?;
+            archive::restore(&remote, &dir, &remote_bin, opts)
+        }
     }
 }
 
-fn transfer(dir: Direction, a: TransferArgs) -> Result<()> {
+fn scope_of(root: &std::path::Path, paths: &[String]) -> Result<Scope> {
+    let cwd = std::env::current_dir()?;
+    Scope::from_args(root, &cwd, paths)
+}
+
+fn transfer(dir: Direction, a: PathTransferArgs) -> Result<()> {
     let root = here()?;
     let cfg = Config::load(&root)?;
+    let scope = scope_of(&root, &a.paths)?;
+    let mut opts = sync_opts(a.transfer);
+    opts.scope = scope;
     let name = match dir {
         Direction::Push => "push",
         Direction::Pull => "pull",
         Direction::Both => "sync",
     };
     let _lock = projsync::lock::acquire(&root, name)?;
-    sync::run(&root, &cfg, dir, sync_opts(a)).map(|_| ())
+    sync::run(&root, &cfg, dir, opts).map(|_| ())
 }
 
 fn sync_opts(a: TransferArgs) -> sync::Opts {
@@ -261,6 +302,7 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
         keep_both: a.keep_both,
         propagate_deletes: a.propagate_deletes,
         verbose: a.verbose,
+        scope: Scope::all(),
     }
 }
 

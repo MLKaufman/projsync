@@ -10,6 +10,7 @@ pub mod lock;
 pub mod manifest;
 pub mod progress;
 pub mod remote;
+pub mod scope;
 pub mod state;
 pub mod status;
 pub mod sync;

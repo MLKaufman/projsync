@@ -15,6 +15,7 @@ use crate::{
     diff::{Action, Item},
     manifest::FileEntry,
     remote::{self, ssh_opts},
+    scope::Scope,
     state::{self, BASE_VERSION, Base, BaseEntry},
     status::{self, Report},
     util::{fmt_time, human_size, list_limit, more_line, shell_quote},
@@ -79,7 +80,7 @@ pub enum Resolution {
     Skip,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Opts {
     /// Skip the confirmation prompt (and, without a strategy, skip conflicts).
     pub yes: bool,
@@ -93,6 +94,8 @@ pub struct Opts {
     pub propagate_deletes: bool,
     /// List every file in the plan instead of the first few per section.
     pub verbose: bool,
+    /// Only transfer/delete under these paths (default: everything).
+    pub scope: Scope,
 }
 
 /// One file to copy, with the content it will have (for the base).
@@ -254,6 +257,7 @@ pub fn build_plan(
     dir: Direction,
     hosts: &Hosts,
     propagate_deletes: bool,
+    scope: &Scope,
     mut decide: impl FnMut(&Item) -> Result<Resolution>,
 ) -> Result<Plan> {
     let mut taken: HashSet<String> = report
@@ -269,7 +273,7 @@ pub fn build_plan(
         Side::Remote => i.remote.clone(),
     };
 
-    for i in &report.items {
+    for i in report.items.iter().filter(|i| scope.contains(&i.path)) {
         match i.action {
             Action::Push if dir.pushes() => plan
                 .push
@@ -387,18 +391,28 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
     for w in &report.warnings {
         eprintln!("warning: {w}\n");
     }
+    if !opts.scope.is_all() {
+        println!("Only under: {}\n", opts.scope.describe());
+    }
 
     let hosts = Hosts::new(cfg);
     let strategy = opts.prefer.is_some() || opts.keep_both;
     let interactive = !strategy && !opts.yes && io::stdin().is_terminal();
     let mut sticky: Option<char> = None;
-    let plan = build_plan(&report, dir, &hosts, opts.propagate_deletes, |item| {
-        if interactive {
-            ask(item, dir, &mut sticky)
-        } else {
-            Ok(auto_resolution(&opts, dir, item))
-        }
-    })?;
+    let plan = build_plan(
+        &report,
+        dir,
+        &hosts,
+        opts.propagate_deletes,
+        &opts.scope,
+        |item| {
+            if interactive {
+                ask(item, dir, &mut sticky)
+            } else {
+                Ok(auto_resolution(&opts, dir, item))
+            }
+        },
+    )?;
 
     let old = state::load_base(root)?;
     let skipped = plan
@@ -952,7 +966,7 @@ mod tests {
             ],
             &[],
         );
-        let plan = build_plan(&r, Direction::Both, &hosts(), false, |_| {
+        let plan = build_plan(&r, Direction::Both, &hosts(), false, &Scope::all(), |_| {
             Ok(Resolution::KeepBoth(Side::Local))
         })
         .unwrap();
@@ -971,7 +985,7 @@ mod tests {
         );
 
         // push: the copy stays on the remote; nothing is pulled.
-        let plan = build_plan(&r, Direction::Push, &hosts(), false, |_| {
+        let plan = build_plan(&r, Direction::Push, &hosts(), false, &Scope::all(), |_| {
             Ok(Resolution::KeepBoth(Side::Local))
         })
         .unwrap();
@@ -981,12 +995,12 @@ mod tests {
 
         // A command can't apply a version it isn't allowed to write.
         assert!(
-            build_plan(&r, Direction::Push, &hosts(), false, |_| Ok(
+            build_plan(&r, Direction::Push, &hosts(), false, &Scope::all(), |_| Ok(
                 Resolution::Win(Side::Remote)
             ))
             .is_err()
         );
-        let plan = build_plan(&r, Direction::Pull, &hosts(), false, |_| {
+        let plan = build_plan(&r, Direction::Pull, &hosts(), false, &Scope::all(), |_| {
             Ok(Resolution::Skip)
         })
         .unwrap();
