@@ -22,7 +22,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, BufRead, IsTerminal, Write},
     path::Path,
@@ -96,6 +96,8 @@ pub struct Opts {
     pub verbose: bool,
     /// Only transfer/delete under these paths (default: everything).
     pub scope: Scope,
+    /// Don't compare the transfer size with free space (df) first.
+    pub no_space_check: bool,
 }
 
 /// One file to copy, with the content it will have (for the base).
@@ -449,6 +451,10 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
         );
     }
 
+    if !opts.no_space_check {
+        check_space(root, cfg, &report, &plan)?;
+    }
+
     let stamp = trash_stamp();
     print!("{}", render_plan(&plan, &stamp, opts.verbose));
     if skipped > 0 {
@@ -503,6 +509,68 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
     }
     println!("{done}.");
     Ok(outcome)
+}
+
+/// Bytes `dest` needs free for its part of the plan: net growth, plus room
+/// for the largest overwritten file (rsync writes a new copy before replacing
+/// the old one), plus conflict copies made there.
+pub fn space_needed(report: &Report, plan: &Plan, dest: Side) -> u64 {
+    let items: HashMap<&str, &Item> = report.items.iter().map(|i| (i.path.as_str(), i)).collect();
+    let on = |path: &str, side: Side| {
+        items.get(path).and_then(|i| match side {
+            Side::Local => i.local.as_ref(),
+            Side::Remote => i.remote.as_ref(),
+        })
+    };
+    let list = match dest {
+        Side::Remote => &plan.push,
+        Side::Local => &plan.pull,
+    };
+    let mut growth = 0u64;
+    let mut largest_overwrite = 0u64;
+    for t in list {
+        let old = on(&t.path, dest).map_or(0, |e| e.size);
+        growth += t.entry.size.saturating_sub(old);
+        if old > 0 {
+            largest_overwrite = largest_overwrite.max(t.entry.size);
+        }
+    }
+    let copies: u64 = plan
+        .copies
+        .iter()
+        .filter(|c| c.side == dest)
+        .filter_map(|c| on(&c.from, dest).map(|e| e.size))
+        .sum();
+    growth + largest_overwrite + copies
+}
+
+fn check_space(root: &Path, cfg: &Config, report: &Report, plan: &Plan) -> Result<()> {
+    for dest in [Side::Remote, Side::Local] {
+        let need = space_needed(report, plan, dest);
+        if need == 0 {
+            continue;
+        }
+        let target = match dest {
+            Side::Local => Ok(Remote::Local(root.to_path_buf())),
+            Side::Remote => remote::resolve(&cfg.remote),
+        };
+        match target.and_then(|t| remote::free_bytes(&t)) {
+            Ok(free) if need > free => bail!(
+                "not enough free space on the {} side: this needs about {}, {} is free.\n\
+                 Free up space, transfer part of it (e.g. `projsync push results/`), \
+                 or use --no-space-check if df is wrong about this file system.",
+                dest.name(),
+                human_size(need),
+                human_size(free)
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "warning: couldn't check free space on the {} side ({e:#}); continuing.\n",
+                dest.name()
+            ),
+        }
+    }
+    Ok(())
 }
 
 fn deletes_note(n: usize) -> String {
@@ -888,6 +956,57 @@ mod tests {
             items,
         }
     }
+    #[test]
+    fn space_needed_counts_growth_largest_overwrite_and_copies() {
+        let sized = |p: &str, h: &str, size: u64| {
+            Some(FileEntry {
+                path: p.into(),
+                size,
+                mtime: 1,
+                hash: h.into(),
+            })
+        };
+        let r = report(
+            vec![
+                // new on remote: 100
+                Item {
+                    path: "new".into(),
+                    action: Action::Push,
+                    local: sized("new", "a", 100),
+                    remote: None,
+                },
+                // grows 10 → 50: growth 40, overwrite peak 50
+                Item {
+                    path: "grow".into(),
+                    action: Action::Push,
+                    local: sized("grow", "b", 50),
+                    remote: sized("grow", "c", 10),
+                },
+                // shrinks 30 → 5: growth 0, overwrite peak 5
+                Item {
+                    path: "shrink".into(),
+                    action: Action::Push,
+                    local: sized("shrink", "d", 5),
+                    remote: sized("shrink", "e", 30),
+                },
+            ],
+            &[],
+        );
+        let mut plan = Plan::default();
+        for i in &r.items {
+            plan.push
+                .push(Transfer::of(&i.path, i.local.as_ref().unwrap()));
+        }
+        assert_eq!(space_needed(&r, &plan, Side::Remote), 100 + 40 + 50);
+        assert_eq!(space_needed(&r, &plan, Side::Local), 0);
+        plan.copies.push(ConflictCopy {
+            side: Side::Remote,
+            from: "grow".into(),
+            to: "g2".into(),
+        });
+        assert_eq!(space_needed(&r, &plan, Side::Remote), 190 + 10);
+    }
+
     fn hosts() -> Hosts {
         Hosts {
             local: "mac".into(),

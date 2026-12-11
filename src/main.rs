@@ -135,6 +135,9 @@ struct TransferArgs {
     /// List every file in the plan (default: the first 20 per section)
     #[arg(short, long)]
     verbose: bool,
+    /// Don't check free space (df) on the receiving side first
+    #[arg(long)]
+    no_space_check: bool,
     /// Resolve conflicts with this side's version (the other is overwritten
     /// unless --keep-both)
     #[arg(long, value_enum)]
@@ -303,6 +306,7 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
         propagate_deletes: a.propagate_deletes,
         verbose: a.verbose,
         scope: Scope::all(),
+        no_space_check: a.no_space_check,
     }
 }
 

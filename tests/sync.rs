@@ -229,3 +229,26 @@ fn long_plans_are_shortened_unless_verbose() {
     );
     assert!(out.contains("pushed 30 file(s)"), "{out}");
 }
+
+#[test]
+fn refuses_when_the_receiving_side_lacks_space() {
+    let f = Fixture::new();
+    write(&f.local, "data/big", &"x".repeat(5000));
+    let push = |extra: &[&str]| {
+        let mut args = vec!["push", "--yes"];
+        args.extend(extra);
+        f.projsync_env(&f.local, &args, &[("PROJSYNC_FAKE_FREE_BYTES", "1000")])
+    };
+    let o = push(&[]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("not enough free space on the remote side"),
+        "{err}"
+    );
+    assert!(!f.remote.join("data/big").exists());
+
+    let o = push(&["--no-space-check"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(f.remote.join("data/big").exists());
+}

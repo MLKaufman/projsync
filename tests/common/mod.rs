@@ -75,9 +75,15 @@ impl Fixture {
     }
 
     pub fn projsync(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.projsync_env(cwd, args, &[])
+    }
+
+    /// projsync with extra environment variables.
+    pub fn projsync_env(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_projsync"));
         c.args(args).current_dir(cwd).stdin(Stdio::null());
         self.envs(&mut c);
+        c.envs(env.iter().copied());
         c.output().unwrap()
     }
 

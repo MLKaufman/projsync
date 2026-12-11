@@ -126,6 +126,16 @@ Both clones must be clean (no uncommitted changes to tracked files), each at
 its upstream, and both at the same commit. Otherwise projsync refuses and says
 what to fix with git.
 
+### Free space
+
+Before copying, push/pull/sync compare what the receiving side needs (net
+growth, plus room for the largest file being replaced, since rsync writes the
+new copy before removing the old one) with what `df` reports there, and stop
+if it won't fit. If `df` can't be run they warn and carry on.
+`--no-space-check` skips this. `df` doesn't know about per-user or per-group
+quotas, so on HPC storage with quotas it can still overestimate the room you
+have.
+
 ### Conflicts
 
 A file changed differently on both sides since the last sync:
