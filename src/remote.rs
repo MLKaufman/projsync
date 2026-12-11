@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    io::Write,
+    io::{IsTerminal, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -34,30 +34,53 @@ pub fn resolve(remote: &str) -> Result<Remote> {
     })
 }
 
+/// `Some(label)` if progress should be shown (stderr is a terminal).
+pub fn progress_label(label: &str) -> Option<&str> {
+    std::io::stderr().is_terminal().then_some(label)
+}
+
 /// Manifest of the clone at `root`, using that clone's own .projsync.toml
 /// excludes. `rehash` ignores the hash cache and reads every file.
-pub fn local_manifest(root: &Path, rehash: bool) -> Result<Manifest> {
+pub fn local_manifest(root: &Path, rehash: bool, progress: Option<&str>) -> Result<Manifest> {
     let root = git::resolve_root(root)?;
     let patterns = Config::load_optional(&root)?
         .map(|c| c.exclude)
         .unwrap_or_default();
-    manifest::build(&root, &Excludes::new(&patterns)?, !rehash)
+    manifest::build(&root, &Excludes::new(&patterns)?, !rehash, progress)
 }
 
 pub fn fetch_manifest(cfg: &Config, rehash: bool) -> Result<Manifest> {
-    manifest_of(&cfg.remote, &cfg.remote_bin, rehash)
+    manifest_of(
+        &cfg.remote,
+        &cfg.remote_bin,
+        rehash,
+        progress_label("remote").is_some(),
+    )
 }
 
-/// Manifest of any clone given as `host:path` or a local path.
-pub fn manifest_of(remote: &str, remote_bin: &str, rehash: bool) -> Result<Manifest> {
+/// Manifest of any clone given as `host:path` or a local path. With
+/// `progress`, long hashing on that side prints progress labelled "remote".
+pub fn manifest_of(
+    remote: &str,
+    remote_bin: &str,
+    rehash: bool,
+    progress: bool,
+) -> Result<Manifest> {
     let m = match Remote::parse(remote)? {
-        Remote::Local(p) => local_manifest(&p, rehash)
+        Remote::Local(p) => local_manifest(&p, rehash, progress.then_some("remote"))
             .with_context(|| format!("building manifest of remote {}", p.display()))?,
         Remote::Ssh { host, path } => {
             // remote_bin is left unquoted on purpose so `~/bin/projsync` expands.
+            // ssh gives the remote no terminal, so ask for progress explicitly;
+            // its stderr comes straight through to ours.
             let cmd = format!(
-                "{remote_bin} manifest --json{} {}",
+                "{remote_bin} manifest --json{}{} {}",
                 if rehash { " --rehash" } else { "" },
+                if progress {
+                    " --progress-label remote"
+                } else {
+                    ""
+                },
                 shell_quote(&path)
             );
             let out = Command::new("ssh")

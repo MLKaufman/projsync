@@ -91,7 +91,7 @@ pub fn archive(root: &Path, cfg: &Config, opts: ArchiveOpts) -> Result<()> {
     println!("\n== 2/3 verify: re-reading every file in the archive");
     let (local, archived) = std::thread::scope(|s| {
         let r = s.spawn(|| remote::fetch_manifest(cfg, true));
-        let l = remote::local_manifest(root, false);
+        let l = remote::local_manifest(root, false, remote::progress_label("local"));
         (l, r.join().expect("remote manifest thread panicked"))
     });
     let (local, archived) = (local?, archived?);
@@ -153,7 +153,7 @@ pub fn restore(remote_spec: &str, dir: &Path, remote_bin: &str, opts: sync::Opts
     let remote_spec = remote.to_string();
 
     println!("== 1/2 clone");
-    let m = remote::manifest_of(&remote_spec, remote_bin, false)?;
+    let m = remote::manifest_of(&remote_spec, remote_bin, false, true)?;
     let url = m.git.origin.clone().with_context(|| {
         format!("{remote_spec} has no `origin` git remote, so there is nothing to clone from")
     })?;

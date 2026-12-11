@@ -66,7 +66,7 @@ pub fn compute(root: &Path, cfg: &Config) -> Result<Report> {
     // Remote (ssh, maybe Duo) and local hashing run concurrently.
     let (local, remote) = std::thread::scope(|s| {
         let r = s.spawn(|| remote::fetch_manifest(cfg, false));
-        let l = remote::local_manifest(root, false);
+        let l = remote::local_manifest(root, false, remote::progress_label("local"));
         (l, r.join().expect("remote manifest thread panicked"))
     });
     let (local, remote) = (local?, remote?);

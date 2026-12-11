@@ -220,3 +220,56 @@ fn restore_from_moved_archive_writes_local_override() {
     let ov = read(&dest, ".projsync/config.toml");
     assert!(ov.contains(moved.to_str().unwrap()), "{ov}");
 }
+
+#[test]
+fn verify_passes_on_fresh_archive_locally_and_remotely() {
+    let f = Fixture::new();
+    write(&f.local, "data/a.txt", "a");
+    write(&f.local, "results/b.csv", "b");
+    ok(&f, &f.local, &["archive", "--yes", "--read-only"]);
+
+    // On the archive machine itself (read-only: verify writes nothing).
+    let out = ok(&f, &f.remote, &["verify"]);
+    assert!(out.contains("OK: all 2 file(s)"), "{out}");
+    // From the local clone, against its configured remote.
+    let out = ok(&f, &f.local, &["verify", "--remote"]);
+    assert!(out.contains("OK: all 2 file(s)"), "{out}");
+}
+
+#[test]
+fn verify_reports_changed_missing_and_new_files() {
+    let f = Fixture::new();
+    write(&f.local, "data/a.txt", "aaaa");
+    write(&f.local, "data/gone.txt", "g");
+    write(&f.local, "data/ok.txt", "fine");
+    ok(&f, &f.local, &["archive", "--yes"]);
+
+    write(&f.remote, "data/a.txt", "AAAA"); // same size, different bytes
+    fs::remove_file(f.remote.join("data/gone.txt")).unwrap();
+    write(&f.remote, "data/new.txt", "added later");
+
+    let (good, out, err) = run(&f, &f.remote, &["verify"]);
+    assert!(!good, "{out}");
+    assert!(out.contains("FAILED   data/a.txt"), "{out}");
+    assert!(out.contains("MISSING  data/gone.txt"), "{out}");
+    assert!(
+        out.contains("1 file(s) are not in the manifest") && out.contains("data/new.txt"),
+        "{out}"
+    );
+    assert!(err.contains("verification FAILED: 2 of 3 file(s)"), "{err}");
+
+    let (good, _, err) = run(&f, &f.local, &["verify", "--remote"]);
+    assert!(!good);
+    assert!(err.contains("FAILED"), "{err}");
+}
+
+#[test]
+fn verify_without_manifest_explains() {
+    let f = Fixture::new();
+    let (good, _, err) = run(&f, &f.remote, &["verify"]);
+    assert!(!good);
+    assert!(
+        err.contains("no MANIFEST.blake3") && err.contains("projsync archive"),
+        "{err}"
+    );
+}

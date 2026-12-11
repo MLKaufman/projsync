@@ -1,11 +1,16 @@
 //! Per-side manifest of ignored files: path, size, mtime, blake3.
 
-use crate::{config::STATE_DIR, git, git::GitState};
+use crate::{
+    config::STATE_DIR,
+    git,
+    git::GitState,
+    progress::{self, Counter},
+};
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::HashMap, fs, io, io::Read, os::unix::fs::MetadataExt, path::Path};
 
 /// Bumped when the JSON shape changes; both sides must agree.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -98,16 +103,50 @@ impl Excludes {
 }
 
 pub fn hash_file(path: &Path) -> io::Result<String> {
+    hash_file_counted(path, &Counter::default())
+}
+
+/// Files at least this big are hashed on several cores.
+const BIG_FILE: u64 = 64 << 20;
+
+/// Hash a file, adding bytes to `counter` as they are read (so progress
+/// moves inside large files too).
+pub fn hash_file_counted(path: &Path, counter: &Counter) -> io::Result<String> {
+    let mut f = fs::File::open(path)?;
+    let big = f.metadata()?.len() >= BIG_FILE;
     let mut h = blake3::Hasher::new();
-    h.update_reader(fs::File::open(path)?)?;
+    // Big files: larger reads, hashed on several cores (BLAKE3 is a tree hash;
+    // the result is identical either way).
+    let mut buf = vec![0u8; if big { 16 << 20 } else { 1 << 20 }];
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if big {
+            h.update_rayon(&buf[..n]);
+        } else {
+            h.update(&buf[..n]);
+        }
+        counter.add_bytes(n as u64);
+    }
+    counter.file_done();
     Ok(h.finalize().to_hex().to_string())
 }
 
 /// Build the manifest for the clone at `root` (already resolved to the repo top).
 /// Hashes are reused from this side's hash cache when size and mtime match.
 /// With `use_cache` false every file is re-read (the fresh hashes still
-/// refresh the cache).
-pub fn build(root: &Path, excludes: &Excludes, use_cache: bool) -> Result<Manifest> {
+/// refresh the cache). With `progress` Some(label), long hashing runs print
+/// progress lines to stderr.
+pub fn build(
+    root: &Path,
+    excludes: &Excludes,
+    use_cache: bool,
+    progress: Option<&str>,
+) -> Result<Manifest> {
     let mut git = git::state(root)?;
     git.untracked.retain(|p| p != ARCHIVE_MANIFEST);
     let candidates = git::ignored_files(root)?;
@@ -117,15 +156,34 @@ pub fn build(root: &Path, excludes: &Excludes, use_cache: bool) -> Result<Manife
         HashMap::new()
     };
 
-    let results: Vec<Result<FileEntry, Skipped>> = candidates
+    // Pass 1: stat everything (cheap) and split cache hits from files to hash.
+    let stats: Vec<Result<Stat, Skipped>> = candidates
         .par_iter()
         .filter(|p| !excludes.is_excluded(p.trim_end_matches('/')))
-        .map(|p| entry_for(root, p, &cache))
+        .map(|p| stat_entry(root, p))
         .collect();
-
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-    for r in results {
+    let mut todo = Vec::new();
+    for r in stats {
+        match r {
+            Ok(st) => match cached(&st, &cache) {
+                Some(f) => files.push(f),
+                None => todo.push(st),
+            },
+            Err(s) => skipped.push(s),
+        }
+    }
+
+    // Pass 2: hash the rest, with progress against the known total.
+    let total: u64 = todo.iter().map(|s| s.size).sum();
+    let hashed: Vec<Result<FileEntry, Skipped>> =
+        progress::run(progress, total, todo.len() as u64, |counter| {
+            todo.par_iter()
+                .map(|st| hash_stat(root, st, counter))
+                .collect()
+        });
+    for r in hashed {
         match r {
             Ok(f) => files.push(f),
             Err(s) => skipped.push(s),
@@ -149,42 +207,68 @@ pub fn build(root: &Path, excludes: &Excludes, use_cache: bool) -> Result<Manife
     })
 }
 
+#[derive(Debug, Clone)]
+struct Stat {
+    rel: String,
+    size: u64,
+    mtime: i64,
+}
+
+fn skip(rel: &str, reason: String) -> Skipped {
+    Skipped {
+        path: rel.trim_end_matches('/').to_string(),
+        reason,
+    }
+}
+
+fn stat_entry(root: &Path, rel: &str) -> Result<Stat, Skipped> {
+    if rel.ends_with('/') {
+        return Err(skip(rel, "directory (nested git repository?)".into()));
+    }
+    let md = fs::symlink_metadata(root.join(rel)).map_err(|e| skip(rel, e.to_string()))?;
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        return Err(skip(rel, "symlink (not synced)".into()));
+    }
+    if !ft.is_file() {
+        return Err(skip(rel, "not a regular file".into()));
+    }
+    Ok(Stat {
+        rel: rel.to_string(),
+        size: md.len(),
+        mtime: md.mtime() * 1_000_000_000 + md.mtime_nsec(),
+    })
+}
+
+fn cached(st: &Stat, cache: &HashMap<String, FileEntry>) -> Option<FileEntry> {
+    cache
+        .get(&st.rel)
+        .filter(|c| c.size == st.size && c.mtime == st.mtime)
+        .cloned()
+}
+
+fn hash_stat(root: &Path, st: &Stat, counter: &Counter) -> Result<FileEntry, Skipped> {
+    let hash = hash_file_counted(&root.join(&st.rel), counter)
+        .map_err(|e| skip(&st.rel, format!("cannot read: {e}")))?;
+    Ok(FileEntry {
+        path: st.rel.clone(),
+        size: st.size,
+        mtime: st.mtime,
+        hash,
+    })
+}
+
+#[cfg(test)]
 fn entry_for(
     root: &Path,
     rel: &str,
     cache: &HashMap<String, FileEntry>,
 ) -> Result<FileEntry, Skipped> {
-    let skip = |reason: String| Skipped {
-        path: rel.trim_end_matches('/').to_string(),
-        reason,
-    };
-    if rel.ends_with('/') {
-        return Err(skip("directory (nested git repository?)".into()));
+    let st = stat_entry(root, rel)?;
+    match cached(&st, cache) {
+        Some(f) => Ok(f),
+        None => hash_stat(root, &st, &Counter::default()),
     }
-    let full = root.join(rel);
-    let md = fs::symlink_metadata(&full).map_err(|e| skip(e.to_string()))?;
-    let ft = md.file_type();
-    if ft.is_symlink() {
-        return Err(skip("symlink (not synced)".into()));
-    }
-    if !ft.is_file() {
-        return Err(skip("not a regular file".into()));
-    }
-    let size = md.len();
-    let mtime = md.mtime() * 1_000_000_000 + md.mtime_nsec();
-    if let Some(c) = cache.get(rel)
-        && c.size == size
-        && c.mtime == mtime
-    {
-        return Ok(c.clone());
-    }
-    let hash = hash_file(&full).map_err(|e| skip(format!("cannot read: {e}")))?;
-    Ok(FileEntry {
-        path: rel.to_string(),
-        size,
-        mtime,
-        hash,
-    })
 }
 
 fn load_cache(root: &Path) -> HashMap<String, FileEntry> {
@@ -282,6 +366,20 @@ mod tests {
         );
         assert!(e.is_excluded("a/b/c"));
         assert!(!e.is_excluded("x/a/b/c"));
+    }
+
+    #[test]
+    fn big_file_hash_matches_single_threaded() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("big");
+        let data: Vec<u8> = (0..(BIG_FILE as usize + 12_345))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&f, &data).unwrap();
+        assert_eq!(
+            hash_file(&f).unwrap(),
+            blake3::hash(&data).to_hex().to_string()
+        );
     }
 
     #[test]

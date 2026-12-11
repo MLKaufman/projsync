@@ -98,6 +98,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 | `push` / `pull` / `sync` | Copy one-sided changes with rsync. Shows the plan and asks first (`--yes` skips). `--progress` for rsync progress. |
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
 | `restore <remote> <dir>` | `git clone` the repo the archive came from (its `origin`), then `pull` the data. Works on read-only archives. |
+| `verify [path]` / `verify --remote` | Re-read every file listed in `MANIFEST.blake3` and report any that changed, went missing or can't be read; also lists files added since the archive was written. Read-only, so it works on sealed archives. `--remote` verifies this project's remote from your machine. |
 | `manifest [--json] [--rehash] [path]` | List ignored files with hashes (what status runs over ssh). |
 
 ### Before every transfer
@@ -140,13 +141,28 @@ Deleting a file on one side is **not** propagated; `status` lists it as
 
 ## Verifying an archive later
 
+On the HPC, in the archived clone:
+
 ```bash
-ssh alpine-dtn 'cd /pl/active/lab/proj-x && b3sum --check MANIFEST.blake3'
+projsync verify
 ```
 
-or `projsync manifest --rehash /pl/active/lab/proj-x` on the HPC.
-`MANIFEST.blake3` covers the git-ignored data; tracked files are covered by
-git itself (`git fsck`). To change a read-only archive: `chmod -R u+w` on it.
+or from your own machine, for the project you're in:
+
+```bash
+projsync verify --remote
+```
+
+`MANIFEST.blake3` uses `b3sum`'s format, so `b3sum --check MANIFEST.blake3`
+also works where `b3sum` is installed. It covers the git-ignored data;
+tracked files are covered by git itself (`git fsck`). To change a read-only
+archive: `chmod -R u+w` on it.
+
+## Progress
+
+Hashing that takes more than a couple of seconds prints a progress line
+every 10 seconds (bytes, files, speed, time left), for both sides when they
+hash at the same time. Files of 64 MiB and up are hashed on several cores.
 
 ## Development
 

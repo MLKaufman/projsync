@@ -70,6 +70,19 @@ enum Cmd {
         #[command(flatten)]
         transfer: TransferArgs,
     },
+    /// Re-read every file in an archive and check it against MANIFEST.blake3
+    Verify {
+        /// Verify this project's remote (from .projsync.toml) instead of a
+        /// clone on this machine
+        #[arg(long, conflicts_with = "path")]
+        remote: bool,
+        /// Print hashing progress to stderr under this label (default: only
+        /// when stderr is a terminal)
+        #[arg(long, value_name = "LABEL")]
+        progress_label: Option<String>,
+        /// Top of the archived clone
+        path: Option<PathBuf>,
+    },
     /// Print the manifest of git-ignored files in a clone (run over ssh by status/sync)
     Manifest {
         /// Output JSON
@@ -78,6 +91,10 @@ enum Cmd {
         /// Re-read every file instead of trusting the hash cache
         #[arg(long)]
         rehash: bool,
+        /// Print hashing progress to stderr under this label (default: only
+        /// when stderr is a terminal)
+        #[arg(long, value_name = "LABEL")]
+        progress_label: Option<String>,
         /// Top of the clone
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -126,6 +143,11 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init { remote, force } => init(&remote, force),
         Cmd::Ignore { targets } => ignore(&targets),
+        Cmd::Verify {
+            remote,
+            progress_label,
+            path,
+        } => verify(remote, progress_label, path),
         Cmd::Status { json, verbose } => {
             let root = here()?;
             let cfg = Config::load(&root)?;
@@ -137,8 +159,19 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Manifest { json, rehash, path } => {
-            let m = remote::local_manifest(&path, rehash)?;
+        Cmd::Manifest {
+            json,
+            rehash,
+            progress_label,
+            path,
+        } => {
+            let m = remote::local_manifest(
+                &path,
+                rehash,
+                progress_label
+                    .as_deref()
+                    .or(remote::progress_label("hashing")),
+            )?;
             if json {
                 serde_json::to_writer(std::io::stdout().lock(), &m)?;
                 println!();
@@ -192,6 +225,84 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
             PreferArg::Remote => Side::Remote,
         }),
         keep_both: a.keep_both,
+    }
+}
+
+fn verify(remote: bool, label: Option<String>, path: Option<PathBuf>) -> Result<()> {
+    let label = label.as_deref();
+    if !remote {
+        let path = path.unwrap_or_else(|| PathBuf::from("."));
+        let report =
+            projsync::verify::verify(&path, label.or(remote::progress_label("verifying")))?;
+        return print_verify(&report);
+    }
+    let cfg = Config::load(&here()?)?;
+    match Remote::parse(&cfg.remote)? {
+        Remote::Local(p) => {
+            let report = projsync::verify::verify(&p, label.or(remote::progress_label("remote")))?;
+            print_verify(&report)
+        }
+        Remote::Ssh { host, path } => {
+            // The remote prints its own report; we pass its result through.
+            let cmd = format!(
+                "{} verify{} {}",
+                cfg.remote_bin,
+                if remote::progress_label("").is_some() {
+                    " --progress-label remote"
+                } else {
+                    ""
+                },
+                projsync::util::shell_quote(&path)
+            );
+            let st = std::process::Command::new("ssh")
+                .args(remote::ssh_opts())
+                .arg(&host)
+                .arg(&cmd)
+                .status()
+                .context("running ssh")?;
+            if !st.success() {
+                bail!("verification on {host} did not pass ({st})");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_verify(r: &projsync::verify::Report) -> Result<()> {
+    for p in &r.failed {
+        println!("FAILED   {p}  (content differs from the manifest)");
+    }
+    for p in &r.missing {
+        println!("MISSING  {p}");
+    }
+    for (p, e) in &r.unreadable {
+        println!("ERROR    {p}  ({e})");
+    }
+    if !r.extra.is_empty() {
+        println!(
+            "note: {} file(s) are not in the manifest (added after it was written, so not covered):",
+            r.extra.len()
+        );
+        for p in r.extra.iter().take(10) {
+            println!("    {p}");
+        }
+        if r.extra.len() > 10 {
+            println!("    ... and {} more", r.extra.len() - 10);
+        }
+    }
+    if r.passed() {
+        println!(
+            "OK: all {} file(s), {}, match MANIFEST.blake3.",
+            r.ok,
+            human_size(r.bytes)
+        );
+        Ok(())
+    } else {
+        bail!(
+            "verification FAILED: {} of {} file(s) do not match MANIFEST.blake3",
+            r.checked() - r.ok,
+            r.checked()
+        )
     }
 }
 
