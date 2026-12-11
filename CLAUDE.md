@@ -3,47 +3,104 @@
 Mirror git-ignored project data (processed data, results) between a local
 clone and an HPC clone of the same git repo, and archive/restore whole
 projects on the HPC. Git/GitHub syncs tracked files; projsync NEVER touches
-.git or tracked files.
+.git or tracked files. Mirror, don't version.
 
-## Config: .projsync.toml (committed)
-remote = "alpine:/pl/active/smith/proj-x"
-exclude = ["work/**", ".nextflow*", ".snakemake/**", "renv/library/**"]
-State dir .projsync/ (gitignored) holds base manifest from last sync.
+Public repo: https://github.com/MLKaufman/projsync. User-facing docs are in
+README.md; this file is for working on the code.
+
+## Status
+All four original milestones are done (manifest+status, push/pull, conflicts,
+archive/restore), plus: `ignore`, `verify`, hashing progress, pruning of
+excluded folders, a run lock, `--propagate-deletes`.
+
+**Never run against a real HPC yet.** Every test uses a local-path "remote".
+Untested for real: ssh + ControlMaster/Duo, macOS openrsync talking to
+Alpine's GNU rsync, the remote `sh -s` scripts (conflict copies, trash moves,
+chmod, MANIFEST write), `--progress-label` over ssh. Treat bug reports from
+the first Alpine run as top priority.
+
+Open housekeeping: no LICENSE, no CI (GitHub Actions running `cargo test` on
+Linux; could also publish a Linux binary).
+
+## Config
+`.projsync.toml` (committed):
+```toml
+remote = "alpine:/pl/active/smith/proj-x"   # host:path, or a local path (tests)
+exclude = [".venv", "renv/library", "work/**", ...]   # init writes DEFAULT_EXCLUDES
+remote_bin = "~/.cargo/bin/projsync"         # optional; left unquoted so ~ expands
+```
+- Exclude patterns follow .gitignore rules: no `/` = any depth, leading `/` =
+  anchored, trailing `/` accepted; excluding a folder excludes everything in it.
+- `.projsync/` (gitignored, per clone): `base.json` (last synced state, local
+  clone only), `hashcache.json` (per side), `config.toml` (per-clone override
+  of `remote`/`remote_bin`, written by restore), `lock`, `trash/`.
+- `MANIFEST.blake3` at the archive root (b3sum format). `.projsync/` and
+  `MANIFEST.blake3` are always excluded.
 
 ## Commands
-init | status | push | pull | sync | archive | restore <remote> <dir>
-- status is read-only; push/pull/sync show the plan and confirm (--yes skips)
-- archive = sync + re-hash remote + write MANIFEST.blake3 + optional chmod -R a-w
-- restore = git clone (URL read from remote repo) + pull
+init | ignore | status | push | pull | sync | archive | restore | verify | manifest
+- status is read-only (only writes the hash cache). push/pull/sync/archive
+  show the plan and confirm; `--yes` skips; no tty and no `--yes` → refuse.
+- `manifest --json [--rehash] [--progress-label L] <path>` is what the local
+  side runs over ssh; output is `Manifest` JSON, versioned by MANIFEST_VERSION.
 
-## Algorithm
-1. Git preflight: both sides clean, HEAD == origin/HEAD, else abort.
-2. Candidates: `git ls-files --others --ignored --exclude-standard` minus excludes.
-3. Manifest per side: path, size, mtime, blake3. Re-hash only if size/mtime
-   changed vs base. Remote manifest via `ssh host projsync manifest --json <path>`.
-4. Three-way diff (local/remote/base): one-sided change → copy;
-   both changed → conflict (--prefer local|remote, keep-both as
-   *.conflict-<host>, or interactive).
-5. Deletions: NOT propagated unless --propagate-deletes (archive only grows).
-6. Transfer: rsync -t --partial --files-from over SSH ControlMaster (Duo once).
-   Update base manifest only after rsync succeeds.
+## Algorithm (as built)
+1. Git preflight (status::preflight): both sides clean, each HEAD == its
+   upstream, local HEAD == remote HEAD. status reports; transfers refuse.
+2. Candidates (manifest::candidates): `git ls-files -o -i --exclude-standard
+   --directory` (wholly ignored folders collapsed), then our own walk of those
+   folders, pruning excluded ones and nested repos without reading them.
+   git's collapsed listing HIDES ignored files inside untracked folders, so
+   those folders are listed again without `--directory` (git::ignored_within).
+3. Manifest per side: stat everything, hash only cache misses (size+mtime vs
+   that side's hash cache), blake3, files ≥64 MiB hashed with rayon.
+4. Three-way diff (diff::classify, by hash; None = absent): l==r in sync;
+   l==base → remote changed (pull / deleted remotely); r==base → push /
+   deleted locally; otherwise conflict, except delete-vs-edit → keep the edit.
+5. Plan (sync::build_plan) → conflict copies → rsync push → rsync pull →
+   deletions (trash). base.json is saved after each step that succeeds.
+6. rsync: `-t --partial -0 --files-from` over the shared ssh connection.
 
-## Build
-Crates: clap, blake3, rayon, serde/serde_json, toml, anyhow.
-Static musl target so the binary runs on Alpine unmodified.
+## Invariants — don't break these
+- push never writes locally; pull never writes to the remote
+  (Direction::allows). `--prefer` against the direction is refused.
+- Nothing is ever deleted outright: deletions need `--propagate-deletes` and
+  go to `.projsync/trash/<stamp>/`; conflict copies never overwrite;
+  `archive` never deletes; a read-only remote is never written.
+- base.json only changes after the corresponding transfer succeeded.
+- The untracked-but-not-ignored warning stays: those files are synced by
+  nobody. Excludes do NOT hide it (deliberate).
+- `ignore` only edits `exclude` (via toml_edit, keeping comments); it does
+  not touch .gitignore (the user walked that back deliberately).
+- Remote ssh paths must be plain (no spaces/shell chars): macOS openrsync has
+  no --protect-args. Enforced in Remote::parse.
+- Archive targets must not look like scratch (archive::check_not_scratch).
+- Both sides must run the same projsync (MANIFEST_VERSION; the local side also
+  passes `--progress-label`, which older binaries reject).
 
-## Milestones
-1. manifest + status (read-only)  ← start here, with tests
-2. push/pull without conflicts
-3. conflict detection/resolution
-4. archive/restore
+## Code map (src/)
+main.rs CLI (clap) and output · config.rs Config, Remote, DEFAULT_EXCLUDES,
+per-clone override · git.rs git queries · manifest.rs Excludes, candidates,
+hashing, cache · diff.rs three-way classify · status.rs report/preflight/render
+· sync.rs plan, conflicts, rsync, trash, next_base · remote.rs ssh, remote
+manifest, run_script, write_file · archive.rs archive + restore · verify.rs ·
+ignore.rs · lock.rs · progress.rs · state.rs base.json, write_atomic · util.rs
 
-## Extra notes
-- Three file classes: tracked (git handles), ignored (projsync syncs),
-  untracked-but-not-ignored → status must WARN so nothing slips through.
+## Build & test
+`cargo test` (unit tests in modules; end-to-end in tests/, fixture in
+tests/common: bare origin + "local" and "remote" clones, remote given as a
+path, so needs git and rsync but no ssh). `cargo clippy --all-targets` and
+`cargo fmt` are kept clean. The user builds on Alpine itself
+(`cargo install --git ...`), so no musl/cross-compile setup.
+
+## Working with the user
+- Commit locally as work completes; ask before every push to GitHub (public).
+- Lab names and other identifying details stay out of the repo (history was
+  rewritten once to remove one); use placeholders like `smith`.
+
+## Background
 - Transfers should target the HPC data transfer node, not a login node.
-- Archive destination must be project/persistent storage, never scratch
-  (purge policies).
+- Archive destination must be project/persistent storage, never scratch.
 - Rejected alternatives: DataLad/git-annex and DVC (versioning is overkill;
   we only need mirroring), Unison (needs matching versions on both ends,
-  clunky ignore rules). Keep projsync simple — mirror, don't version.
+  clunky ignore rules).
