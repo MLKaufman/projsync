@@ -50,6 +50,17 @@ cargo install --git https://github.com/MLKaufman/projsync
 Both sides must run the same manifest version; projsync tells you if they
 don't, and reinstalling with `--force` fixes it.
 
+### Tab completion
+
+```bash
+# zsh: add to ~/.zshrc
+eval "$(projsync completions zsh)"
+# bash: add to ~/.bashrc
+eval "$(projsync completions bash)"
+```
+
+`projsync completions fish` (and `elvish`, `powershell`) work too.
+
 ## Setup
 
 1. Install `projsync` on both machines (see above).

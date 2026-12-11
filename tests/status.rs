@@ -216,3 +216,17 @@ fn nested_repositories_in_ignored_folders_are_skipped() {
     assert_eq!(v["local"]["skipped"][0]["path"], "data/vendor/tool");
     assert_eq!(v["local"]["skipped"][0]["reason"], "nested git repository");
 }
+
+#[test]
+fn completions_cover_subcommands_and_flags() {
+    let f = Fixture::new();
+    for shell in ["bash", "zsh", "fish"] {
+        let o = f.projsync(&f.local, &["completions", shell]);
+        assert!(o.status.success());
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            text.contains("propagate-deletes") && text.contains("archive"),
+            "{shell}"
+        );
+    }
+}

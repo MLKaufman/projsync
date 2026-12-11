@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use projsync::{
     archive,
     config::{CONFIG_FILE, Config, Remote, STATE_DIR},
@@ -83,6 +83,11 @@ enum Cmd {
         /// Top of the archived clone
         path: Option<PathBuf>,
     },
+    /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Print the manifest of git-ignored files in a clone (run over ssh by status/sync)
     Manifest {
         /// Output JSON
@@ -147,6 +152,15 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init { remote, force } => init(&remote, force),
         Cmd::Ignore { targets } => ignore(&targets),
+        Cmd::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "projsync",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
         Cmd::Verify {
             remote,
             progress_label,
