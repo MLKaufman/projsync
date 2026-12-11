@@ -27,6 +27,14 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Keep files or folders local-only: add them to .gitignore (git won't
+    /// track them) and to exclude in .projsync.toml (projsync won't sync them)
+    Ignore {
+        /// Existing paths (anchored to their location) or patterns like `.venv`
+        /// or `*.log` (matched at any depth)
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Show what push/pull would transfer (read-only)
     Status {
         /// Machine-readable output
@@ -117,6 +125,7 @@ fn here() -> Result<PathBuf> {
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init { remote, force } => init(&remote, force),
+        Cmd::Ignore { targets } => ignore(&targets),
         Cmd::Status { json, verbose } => {
             let root = here()?;
             let cfg = Config::load(&root)?;
@@ -184,6 +193,44 @@ fn sync_opts(a: TransferArgs) -> sync::Opts {
         }),
         keep_both: a.keep_both,
     }
+}
+
+fn ignore(targets: &[String]) -> Result<()> {
+    let root = here()?;
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let out = projsync::ignore::ignore(&root, &cwd, targets)?;
+    let mut changed = false;
+    for (p, git, toml) in &out.patterns {
+        let what = match (git, toml) {
+            (true, true) => "added to .gitignore and .projsync.toml",
+            (true, false) => "added to .gitignore (already in .projsync.toml)",
+            (false, true) => "added to .projsync.toml (already in .gitignore)",
+            (false, false) => "already in both",
+        };
+        changed |= git | toml;
+        println!("  {p:<40} {what}");
+    }
+    if !out.still_tracked.is_empty() {
+        let n = out.still_tracked.len();
+        eprintln!("\nwarning: {n} file(s) are tracked by git, so .gitignore does not affect them:");
+        for f in out.still_tracked.iter().take(10) {
+            eprintln!("    {f}");
+        }
+        if n > 10 {
+            eprintln!("    ... and {} more", n - 10);
+        }
+        eprintln!(
+            "  To stop tracking them (your copies are kept):\n    \
+             git ls-files -z --cached --ignored --exclude-standard | xargs -0 git rm --cached --"
+        );
+    }
+    if changed {
+        println!(
+            "\nCommit and push .gitignore and .projsync.toml, then `git pull` on the remote \
+             (push/pull refuse while they are uncommitted). Copies already on the remote are left there."
+        );
+    }
+    Ok(())
 }
 
 fn init(remote: &str, force: bool) -> Result<()> {

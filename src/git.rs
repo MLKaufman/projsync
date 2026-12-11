@@ -87,6 +87,20 @@ pub fn ignored_files(root: &Path) -> Result<Vec<String>> {
     )?)
 }
 
+/// Tracked files that match the ignore rules (git keeps tracking them).
+pub fn tracked_but_ignored(root: &Path) -> Result<Vec<String>> {
+    split_z(ok(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+        ],
+    )?)
+}
+
 /// Untracked files that are NOT ignored: neither git nor projsync syncs them.
 pub fn untracked_unignored(root: &Path) -> Result<Vec<String>> {
     split_z(ok(

@@ -57,19 +57,25 @@ pub struct Excludes {
 impl Excludes {
     pub fn new(patterns: &[String]) -> Result<Self> {
         let mut b = GlobSetBuilder::new();
-        for p in patterns {
-            let p = p.trim_start_matches('/');
+        for raw in patterns {
+            // gitignore-style: a leading '/' anchors to the repo root, a
+            // trailing '/' (directory) is accepted, and a pattern with no
+            // other '/' matches at any depth.
+            let anchored = raw.starts_with('/');
+            let p = raw.trim_start_matches('/').trim_end_matches('/');
+            if p.is_empty() {
+                continue;
+            }
             let mut add = |pat: &str| -> Result<()> {
                 let g = GlobBuilder::new(pat)
                     .literal_separator(true)
                     .build()
-                    .with_context(|| format!("invalid exclude pattern {p:?}"))?;
+                    .with_context(|| format!("invalid exclude pattern {raw:?}"))?;
                 b.add(g);
                 Ok(())
             };
             add(p)?;
-            // gitignore-style: a pattern with no '/' matches at any depth.
-            if !p.contains('/') {
+            if !anchored && !p.contains('/') {
                 add(&format!("**/{p}"))?;
             }
         }
@@ -262,6 +268,20 @@ mod tests {
         ] {
             assert!(!e.is_excluded(p), "{p} should be synced");
         }
+    }
+
+    #[test]
+    fn anchored_and_directory_patterns() {
+        let e = ex(&["/results", "logs/", "/a/b/"]);
+        assert!(e.is_excluded("results/x.csv"));
+        assert!(!e.is_excluded("sub/results/x.csv"), "leading / anchors");
+        assert!(e.is_excluded("logs/run.log"));
+        assert!(
+            e.is_excluded("deep/logs/run.log"),
+            "no leading /: any depth"
+        );
+        assert!(e.is_excluded("a/b/c"));
+        assert!(!e.is_excluded("x/a/b/c"));
     }
 
     #[test]

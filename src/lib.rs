@@ -5,6 +5,7 @@ pub mod archive;
 pub mod config;
 pub mod diff;
 pub mod git;
+pub mod ignore;
 pub mod manifest;
 pub mod remote;
 pub mod state;

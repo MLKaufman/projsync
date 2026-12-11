@@ -79,7 +79,8 @@ pub fn compute(root: &Path, cfg: &Config) -> Result<Report> {
             warnings.push(list(
                 &format!(
                     "{name}: {} untracked file(s) are neither committed nor git-ignored, \
-                     so NEITHER git nor projsync will sync them (commit them or add them to .gitignore)",
+                     so NEITHER git nor projsync will sync them (commit them, add them to .gitignore \
+                     to sync with projsync, or `projsync ignore <path>` to keep them local)",
                     m.git.untracked.len()
                 ),
                 m.git.untracked.iter().cloned(),

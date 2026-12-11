@@ -83,8 +83,9 @@ shouldn't be copied between machines:
 
 Edit the list per project. Only files git already ignores are synced at all.
 
-Exclude patterns are relative to the repo root; a pattern without `/` matches
-at any depth, like in `.gitignore`. Excluding a directory excludes everything
+Exclude patterns follow `.gitignore` rules: relative to the repo root, a
+pattern without `/` matches at any depth, and a leading `/` anchors it to the
+root. Excluding a directory excludes everything
 in it. A clone can override `remote`/`remote_bin` for itself in
 `.projsync/config.toml` (git-ignored; `restore` writes this when needed).
 
@@ -92,6 +93,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 
 | Command | What it does |
 |---|---|
+| `ignore <path or pattern>...` | Keep things local-only: adds them to `.gitignore` **and** `exclude`, so neither git nor projsync syncs them. An existing path is anchored to its location (`/analysis/.venv/`); anything else is a pattern (`.venv`, `*.log`) matching at any depth. Warns about files git already tracks. |
 | `status [--json] [-v]` | Read-only: what push/pull would do, conflicts, git problems, untracked-but-not-ignored files (synced by nobody). |
 | `push` / `pull` / `sync` | Copy one-sided changes with rsync. Shows the plan and asks first (`--yes` skips). `--progress` for rsync progress. |
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
