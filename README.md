@@ -187,17 +187,30 @@ same machine is cleared automatically.
 
 ## How it works
 
+Git and GitHub carry tracked files; projsync carries the git-ignored data
+directly between the two clones:
+
+![Tracked files go through GitHub with git; git-ignored data goes directly between the Mac and Alpine clones with projsync over ssh and rsync](docs/img/overview.svg)
+
+What one `push`, `pull` or `sync` does. Nothing changes until git checks out
+and you approve the plan:
+
+![Check git (refuse if not in sync), read both sides, show the plan and ask, transfer, record](docs/img/run.svg)
+
+Details:
+
 - Candidates: git-ignored, untracked files, minus excludes, `.projsync/` and
   `MANIFEST.blake3`. git lists them with wholly ignored folders collapsed,
   and projsync walks those folders itself, never opening an excluded one, so
   a huge `renv/library`, `.venv` or Nextflow `work/` costs almost nothing.
   Nested git repositories and symlinks are skipped (listed).
 - Each side keeps a blake3 hash cache (`.projsync/hashcache.json`); a file is
-  re-read only if its size or mtime changed. `archive` ignores the cache.
+  re-read only if its size, mtime or inode changed (rsync replaces files with
+  a new inode). `archive` ignores the cache.
 - The last synced state is `.projsync/base.json` in the local clone; local vs
   remote vs base decides push / pull / conflict. It is updated only after
   rsync succeeds.
-- Transfers: `rsync -t --partial --files-from` over one shared ssh connection
+- Transfers: `rsync -t -I --partial --files-from` over one shared ssh connection
   (ControlMaster), so Duo is answered once per 30 minutes.
 - Remote paths must be plain (no spaces or shell characters): macOS's
   built-in rsync has no `--protect-args`.
