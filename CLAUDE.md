@@ -22,8 +22,10 @@ trash empty, chmod, MANIFEST write), `df -Pk` on Alpine storage (quotas it
 can't see), `--progress-label` and `--trash-only` over ssh. Treat bug reports from
 the first Alpine run as top priority.
 
-Open housekeeping: no LICENSE, no CI (GitHub Actions running `cargo test` on
-Linux; could also publish a Linux binary).
+License: MIT (LICENSE). Open housekeeping: no CI yet (GitHub Actions running
+`cargo test` on Linux, then a CI badge; could also publish a Linux binary).
+Stay on 0.x until the first real Alpine run passes; 1.0 means the CLI,
+`.projsync.toml`, base.json and the manifest format are stable.
 
 ## Config
 `.projsync.toml` (committed):

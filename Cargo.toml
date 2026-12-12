@@ -3,6 +3,12 @@ name = "projsync"
 version = "0.1.0"
 edition = "2024"
 description = "Mirror git-ignored project data between a local clone and an HPC clone"
+license = "MIT"
+repository = "https://github.com/MLKaufman/projsync"
+readme = "README.md"
+rust-version = "1.88"
+keywords = ["hpc", "rsync", "sync", "research", "git"]
+categories = ["command-line-utilities", "science"]
 
 [dependencies]
 anyhow = "1.0.105"

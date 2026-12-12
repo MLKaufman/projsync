@@ -2,10 +2,98 @@
 
 ![projsync: mirror git-ignored data between a local clone and an HPC clone](docs/img/logo.svg)
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg?logo=rust)](https://rustup.rs)
+![Platforms: macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)
+![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-yellow.svg)
+
 Mirror git-**ignored** project data (processed data, results) between a local
 clone and an HPC clone of the same git repository, and archive/restore whole
 projects on the HPC. Git syncs tracked files; projsync never touches `.git` or
 tracked files.
+
+> **Status:** young, and not yet run against a real cluster: every test so far
+> uses a second folder on the same machine as the "remote". Expect rough edges
+> over ssh, and please [open an issue](https://github.com/MLKaufman/projsync/issues)
+> with the command and its output if something goes wrong. projsync never
+> deletes data outright (see [Deletions](#deletions)), so a bug should cost
+> you time, not files.
+
+## Why projsync?
+
+A research project usually lives in two places: code on your own machine,
+data and results on the cluster where the heavy jobs run. Git handles the
+code, but the data is git-ignored, often large, and changes on both sides.
+Copying it by hand with `rsync` or `scp` works until you forget which side
+is newer and overwrite something.
+
+projsync uses the git repository you already have as the map: everything git
+ignores is data, and projsync keeps the two copies of it in step.
+
+- **Knows what changed where.** It remembers the last sync, so it can tell
+  "new on the cluster" from "deleted here" from "edited on both sides", and
+  asks instead of guessing.
+- **Shows you first.** Every transfer prints a plan and waits for a yes.
+- **Never loses data.** Conflicts keep both versions, deletions only happen
+  when you ask and go to a trash folder, and archives are verified byte for
+  byte.
+- **Built for clusters.** One ssh connection per run (so one Duo prompt),
+  files are hashed where they live instead of being copied to compare,
+  and environments like `.venv`, `renv/library` or Nextflow `work/` are
+  skipped by default.
+- **Archives and restores whole projects**, with a `MANIFEST.blake3` you can
+  check years later.
+
+How it compares:
+
+| | What it does | Why not just use it |
+|---|---|---|
+| `rsync` / `scp` | Copies files one way | No memory of the last sync: can't tell a deletion from a new file, or spot edits on both sides |
+| [DVC](https://dvc.org), [git-annex](https://git-annex.branchable.com) / [DataLad](https://www.datalad.org) | Version data alongside code | Every data change becomes a commit or tracked object; more machinery than mirroring needs |
+| [Unison](https://github.com/bcpierce00/unison) | Two-way sync with conflict detection | Needs exactly matching versions on both ends, and its own ignore rules separate from `.gitignore` |
+
+projsync mirrors; it doesn't version. If you need the history of every data
+file, use DVC or DataLad.
+
+## Quick start
+
+With projsync installed on both machines ([Install](#install)), ssh set up
+([Connecting to your HPC](#connecting-to-your-hpc)), and the repo cloned in
+both places:
+
+```bash
+cd ~/proj-x
+projsync init alpine-dtn:/projects/smith/proj-x
+git add .projsync.toml .gitignore && git commit -m "projsync config" && git push
+# then `git pull` in the clone on the HPC
+
+projsync status    # what differs, and which way it would go
+projsync sync      # show the plan, ask, then copy both ways
+```
+
+A typical `projsync status`:
+
+```text
+local : ~/proj-x (main @ 11cbe53d, 7 files, 3.6 GiB)
+remote: alpine-dtn:/projects/smith/proj-x (main @ 11cbe53d, 7 files, 4.7 GiB)
+
+to push (local → remote): 1 file(s), 45.0 MiB
+    results/figures/fig3.pdf  (45.0 MiB)
+
+to pull (remote → local): 1 file(s), 1.2 GiB
+    results/model/fit2.rds  (1.2 GiB)
+
+CONFLICTS (changed on both sides): 1 file(s), 13.9 KiB
+    results/summary.csv  (local 13.9 KiB, remote 14.7 KiB)
+
+Resolve conflicts with `projsync sync` (asks per file), or --prefer local|remote, or --keep-both.
+
+in sync: 5 file(s), 3.5 GiB
+```
+
+`push` and `pull` copy one way only; `sync` does both. When a project is
+finished, `projsync archive --read-only` verifies and seals the cluster copy,
+and `projsync restore` brings it back later.
 
 ## Install
 
@@ -63,9 +151,65 @@ eval "$(projsync completions bash)"
 
 `projsync completions fish` (and `elvish`, `powershell`) work too.
 
+## Connecting to your HPC
+
+projsync uses your own `ssh` and `rsync`, so anything that lets you
+`ssh host` from a terminal works. Examples below use CU Boulder's Alpine;
+other clusters differ in names, not in steps.
+
+**1. Use the data transfer node.** Most clusters have a host meant for moving
+data (on Alpine, `dtn.rc.colorado.edu`). Login nodes are shared and often
+throttled; point projsync at the transfer node.
+
+**2. Give it a short name** in `~/.ssh/config` on your own machine:
+
+```text
+Host alpine-dtn
+    HostName dtn.rc.colorado.edu
+    User your_username
+```
+
+**3. Log in once by hand** (`ssh alpine-dtn`) and check the host fingerprint
+against your cluster's documentation.
+
+- **Password + two-factor (e.g. Duo)** works as is: projsync keeps one shared
+  connection open for 30 minutes, so you approve one prompt per session, not
+  one per step.
+- **SSH keys** avoid the prompt entirely where your cluster allows them. On
+  Alpine they work on the transfer nodes from the campus network or VPN, and
+  the public key must be uploaded through CURC's
+  [CILogon registry](https://curc.readthedocs.io/en/latest/additional-resources/registrycilogon-instructions.html)
+  (copying it into `~/.ssh` on the cluster does not work). Then add
+  `IdentityFile ~/.ssh/your_key` to the `Host` entry above.
+
+**4. Check that projsync can run there:**
+
+```bash
+ssh alpine-dtn '~/.cargo/bin/projsync --version'
+ssh alpine-dtn 'git --version'
+```
+
+Both must work: projsync runs itself and git on the cluster to list and hash
+files where they live. If `projsync` isn't found by name over ssh, set
+`remote_bin = "~/.cargo/bin/projsync"` in `.projsync.toml` (the `~` is
+expanded on the cluster).
+
+**5. Choose where the project lives on the cluster.** The remote is
+`host:/absolute/path` to the top of a git clone of the same repository:
+
+- project or lab storage (on Alpine, `/projects/<user>/...` or
+  `/pl/active/<lab>/...`), **never scratch**, which is purged automatically
+  (`archive` refuses paths containing "scratch");
+- written out in full: no `~`, `$USER` or relative paths;
+- plain characters only: letters, digits and `/ . _ - + = : @ % ,` (no
+  spaces), because macOS's rsync can't quote other characters safely.
+
+Clone the repository there and use exactly what `pwd` prints.
+
 ## Setup
 
-1. Install `projsync` on both machines (see above).
+1. Install `projsync` on both machines (see above), and set up ssh
+   ([Connecting to your HPC](#connecting-to-your-hpc)).
 2. In your local clone:
    ```bash
    projsync init alpine-dtn:/pl/active/lab/proj-x
@@ -253,3 +397,7 @@ cargo test
 
 Tests build a bare origin plus two clones in a temp dir, with the "remote"
 given as a local path, so they need git and rsync but no ssh.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
