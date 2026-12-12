@@ -1,5 +1,7 @@
 # projsync
 
+![projsync: mirror git-ignored data between a local clone and an HPC clone](docs/img/logo.svg)
+
 Mirror git-**ignored** project data (processed data, results) between a local
 clone and an HPC clone of the same git repository, and archive/restore whole
 projects on the HPC. Git syncs tracked files; projsync never touches `.git` or
