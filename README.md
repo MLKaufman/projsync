@@ -161,13 +161,35 @@ other clusters differ in names, not in steps.
 data (on Alpine, `dtn.rc.colorado.edu`). Login nodes are shared and often
 throttled; point projsync at the transfer node.
 
-**2. Give it a short name** in `~/.ssh/config` on your own machine:
+**2. Give it a short name** in the ssh config file on your own machine
+(`~/.ssh/config`, a plain text file). If you don't have one yet, create it:
+
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+touch ~/.ssh/config && chmod 600 ~/.ssh/config
+open -e ~/.ssh/config      # macOS TextEdit; or nano ~/.ssh/config
+```
+
+Add an entry (with your own cluster username):
 
 ```text
 Host alpine-dtn
     HostName dtn.rc.colorado.edu
     User your_username
+    ServerAliveInterval 60
 ```
+
+- `Host` is the alias you choose. It's what you type in `ssh alpine-dtn` and
+  in the remote (`alpine-dtn:/projects/...`).
+- `HostName` is the real address of the transfer node.
+- `User` is your cluster username, if it differs from the one on your Mac.
+- `ServerAliveInterval 60` (optional) stops idle connections from being
+  dropped during long transfers.
+- Leave out `ControlMaster`/`ControlPath`: projsync sets these itself to share
+  one connection between its steps.
+
+Entries are matched top to bottom, so put this one above any `Host *` block.
+Test it with `ssh alpine-dtn hostname`.
 
 **3. Log in once by hand** (`ssh alpine-dtn`) and check the host fingerprint
 against your cluster's documentation.
