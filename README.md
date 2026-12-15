@@ -208,21 +208,53 @@ Clone the repository there and use exactly what `pwd` prints.
 
 ## Setup
 
-1. Install `projsync` on both machines (see above), and set up ssh
-   ([Connecting to your HPC](#connecting-to-your-hpc)).
-2. In your local clone:
-   ```bash
-   projsync init alpine-dtn:/pl/active/lab/proj-x
-   git add .projsync.toml .gitignore && git commit -m "projsync config" && git push
-   ```
-   Use an ssh alias for the **data transfer node**, not a login node, and
-   project/persistent storage, never scratch.
-3. Clone the repo on the HPC at that path (or `git pull` there).
+Install `projsync` on both machines (see [Install](#install)) and set up ssh
+([Connecting to your HPC](#connecting-to-your-hpc)) first. Then:
+
+**1. Clone the repository on the HPC** if you haven't already, on project
+storage:
+
+```bash
+ssh alpine-dtn
+cd /projects/your_username
+git clone git@github.com:you/proj-x.git
+cd proj-x && pwd        # this is the path for the next step
+```
+
+**2. In your local clone, point projsync at it:**
+
+```bash
+cd ~/proj-x
+projsync init alpine-dtn:/projects/your_username/proj-x
+```
+
+The argument has the same `host:path` form as `scp` and `rsync`:
+
+| Part | Meaning |
+|---|---|
+| `alpine-dtn` | the `Host` alias from your `~/.ssh/config` (not a real hostname) |
+| `:` | separates the host from the path |
+| `/projects/your_username/proj-x` | the absolute path of the **other git clone** of the same repo |
+
+`init` doesn't connect to anything. It checks that the remote parses, writes
+`.projsync.toml` (the remote plus a default exclude list) and adds `.projsync/`
+to `.gitignore`. The path must already be a clone of the same repository:
+projsync mirrors data between two clones, it doesn't create one.
+
+**3. Commit the config and bring the HPC clone up to date:**
+
+```bash
+git add .projsync.toml .gitignore && git commit -m "projsync config" && git push
+ssh alpine-dtn 'cd /projects/your_username/proj-x && git pull'
+```
+
+**4. Check:** `projsync status` is the first command that uses ssh. It
+compares both sides and copies nothing.
 
 `.projsync.toml` (committed):
 
 ```toml
-remote = "alpine-dtn:/pl/active/lab/proj-x"
+remote = "alpine-dtn:/projects/your_username/proj-x"
 exclude = [".venv", "renv/library", "work/**", ".nextflow*", ...]
 # remote_bin = "~/.cargo/bin/projsync"
 ```
