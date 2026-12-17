@@ -137,7 +137,7 @@ pub fn verify(root: &Path, progress_label: Option<&str>) -> Result<Report> {
         .map(|c| c.exclude)
         .unwrap_or_default();
     let excludes = Excludes::new(&patterns)?;
-    let (candidates, _) =
+    let (candidates, _, _) =
         crate::manifest::candidates(&root, &excludes, &git::untracked_unignored(&root)?)?;
     report.extra = candidates
         .into_iter()

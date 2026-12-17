@@ -181,10 +181,7 @@ fn trash_is_listed_shown_in_status_and_emptied() {
     assert!(out.contains("Nothing to delete"), "{out}");
 
     let out = ok(&f, &["trash", "empty", "--remote", "--yes"]);
-    assert!(
-        out.contains("Deleted 1 file(s), 1 B from the remote trash"),
-        "{out}"
-    );
+    assert!(out.contains("Deleted 1 file(s), 1 B on remote."), "{out}");
     assert!(!f.remote.join(".projsync/trash").exists());
     assert!(
         f.local.join(".projsync/trash").exists(),
@@ -199,4 +196,44 @@ fn trash_is_listed_shown_in_status_and_emptied() {
         log.contains("trash empty  remote") && log.contains("trash empty  local"),
         "{log}"
     );
+}
+
+#[test]
+fn interrupted_copies_are_reported_and_emptied() {
+    let f = synced();
+    // What a cut-off push leaves on the remote, in an ignored folder and in
+    // a tracked one (where git would call the folder untracked).
+    write(&f.remote, "data/.rsync-partial/big.bin", "half");
+    write(&f.remote, ".rsync-partial/top.bin", "ab");
+
+    let st = ok(&f, &["status"]);
+    assert!(
+        st.contains("interrupted copies: 2 part(s) on remote, 6 B in .rsync-partial/"),
+        "{st}"
+    );
+    assert!(
+        !st.contains("untracked"),
+        "rsync's folder is not 'synced by nobody': {st}"
+    );
+
+    let list = ok(&f, &["trash"]);
+    assert!(
+        list.contains("interrupted copies: 2 part(s), 6 B")
+            && list.contains("data/.rsync-partial/big.bin"),
+        "{list}"
+    );
+
+    // Pieces carry no date, so an age keeps them.
+    let out = ok(&f, &["trash", "empty", "--older-than", "1", "--yes"]);
+    assert!(out.contains("Nothing to delete"), "{out}");
+
+    let out = ok(&f, &["trash", "empty", "--local", "--yes"]);
+    assert!(out.contains("Nothing to delete"), "{out}");
+
+    let out = ok(&f, &["trash", "empty", "--yes"]);
+    assert!(out.contains("2 interrupted-copy part(s), 6 B"), "{out}");
+    assert!(!f.remote.join("data/.rsync-partial").exists());
+    assert!(!f.remote.join(".rsync-partial").exists());
+    assert!(f.remote.join("data").exists());
+    assert!(!ok(&f, &["status"]).contains("interrupted copies"));
 }

@@ -4,6 +4,7 @@ use crate::{
     config::{PARTIAL_DIR, STATE_DIR},
     git,
     git::GitState,
+    partial::{self, Piece},
     progress::{self, Counter},
     trash::{self, TrashRun},
 };
@@ -50,11 +51,16 @@ pub struct Manifest {
     /// Runs in `.projsync/trash/` (deleted by --propagate-deletes).
     #[serde(default)]
     pub trash: Vec<TrashRun>,
+    /// Pieces of interrupted copies, in `.rsync-partial/` folders.
+    #[serde(default)]
+    pub partials: Vec<Piece>,
 }
 
-/// Just the trash and read-only flag of a clone, without listing its files
-/// (`manifest --trash-only`).
-pub fn trash_only(root: &Path) -> Result<Manifest> {
+/// Just the trash, interrupted-copy pieces and read-only flag of a clone,
+/// without hashing its files (`manifest --trash-only`).
+pub fn trash_only(root: &Path, excludes: &Excludes) -> Result<Manifest> {
+    let untracked = git::untracked_unignored(root)?;
+    let (_, _, partial_dirs) = candidates(root, excludes, &untracked)?;
     Ok(Manifest {
         version: MANIFEST_VERSION,
         root: root.display().to_string(),
@@ -63,6 +69,7 @@ pub fn trash_only(root: &Path) -> Result<Manifest> {
         skipped: Vec::new(),
         read_only: is_read_only(root),
         trash: trash::summary(root)?,
+        partials: partial::pieces(root, &partial_dirs),
     })
 }
 
@@ -146,14 +153,23 @@ impl Excludes {
     }
 }
 
+/// What the walk found.
+enum Found {
+    File(String),
+    Skip(Skipped),
+    /// A `.rsync-partial` folder (pieces of interrupted copies).
+    Partial(String),
+}
+
 /// Candidate files (git-ignored, not excluded), repo-relative and sorted,
-/// without ever listing the inside of an excluded folder. `untracked` is
+/// without ever listing the inside of an excluded folder, plus skipped
+/// paths and the `.rsync-partial` folders found on the way. `untracked` is
 /// git's untracked-but-not-ignored listing (`GitState::untracked`).
 pub fn candidates(
     root: &Path,
     excludes: &Excludes,
     untracked: &[String],
-) -> Result<(Vec<String>, Vec<Skipped>)> {
+) -> Result<(Vec<String>, Vec<Skipped>, Vec<String>)> {
     let untracked_dirs: Vec<String> = untracked
         .iter()
         .filter(|p| p.ends_with('/'))
@@ -162,40 +178,50 @@ pub fn candidates(
     let mut entries = git::ignored_collapsed(root)?;
     entries.extend(git::ignored_within(root, &untracked_dirs)?);
 
-    let found: Vec<Result<String, Skipped>> = entries
+    let found: Vec<Found> = entries
         .par_iter()
         .flat_map_iter(|e| match e.strip_suffix('/') {
+            Some(dir) if partial::is_partial_dir(dir) => vec![Found::Partial(dir.to_string())],
             Some(dir) => walk(root, dir, excludes),
             None if excludes.is_excluded(e) => Vec::new(),
-            None => vec![Ok(e.clone())],
+            None => vec![Found::File(e.clone())],
         })
         .collect();
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    // An interrupted copy into a tracked folder leaves an untracked one.
+    let mut partials: Vec<String> = untracked
+        .iter()
+        .filter(|p| partial::is_partial_dir(p))
+        .map(|p| p.trim_end_matches('/').to_string())
+        .collect();
     for r in found {
         match r {
-            Ok(f) => files.push(f),
-            Err(s) => skipped.push(s),
+            Found::File(f) => files.push(f),
+            Found::Skip(s) => skipped.push(s),
+            Found::Partial(d) => partials.push(d),
         }
     }
     files.sort();
     files.dedup();
-    Ok((files, skipped))
+    partials.sort();
+    partials.dedup();
+    Ok((files, skipped, partials))
 }
 
 /// Every non-directory under `dir` (all of it git-ignored), skipping
 /// excluded folders and nested git repositories without reading them.
-fn walk(root: &Path, dir: &str, excludes: &Excludes) -> Vec<Result<String, Skipped>> {
+fn walk(root: &Path, dir: &str, excludes: &Excludes) -> Vec<Found> {
     if excludes.is_excluded_dir(dir) {
         return Vec::new();
     }
     let full = root.join(dir);
     if fs::symlink_metadata(full.join(".git")).is_ok() {
-        return vec![Err(skip(dir, "nested git repository".into()))];
+        return vec![Found::Skip(skip(dir, "nested git repository".into()))];
     }
     let rd = match fs::read_dir(&full) {
         Ok(rd) => rd,
-        Err(e) => return vec![Err(skip(dir, format!("cannot list: {e}")))],
+        Err(e) => return vec![Found::Skip(skip(dir, format!("cannot list: {e}")))],
     };
     let mut out = Vec::new();
     let mut subdirs = Vec::new();
@@ -203,13 +229,13 @@ fn walk(root: &Path, dir: &str, excludes: &Excludes) -> Vec<Result<String, Skipp
         let ent = match ent {
             Ok(e) => e,
             Err(e) => {
-                out.push(Err(skip(dir, format!("cannot list: {e}"))));
+                out.push(Found::Skip(skip(dir, format!("cannot list: {e}"))));
                 continue;
             }
         };
         let name = ent.file_name();
         let Some(name) = name.to_str() else {
-            out.push(Err(skip(
+            out.push(Found::Skip(skip(
                 &format!("{dir}/{}", name.to_string_lossy()),
                 "non-UTF-8 file name".into(),
             )));
@@ -218,9 +244,12 @@ fn walk(root: &Path, dir: &str, excludes: &Excludes) -> Vec<Result<String, Skipp
         let rel = format!("{dir}/{name}");
         // file_type() does not follow symlinks: a symlinked folder is a symlink.
         match ent.file_type() {
+            Ok(ft) if ft.is_dir() && name == crate::config::PARTIAL_DIR => {
+                out.push(Found::Partial(rel))
+            }
             Ok(ft) if ft.is_dir() => subdirs.push(rel),
             _ if excludes.is_excluded(&rel) => {}
-            _ => out.push(Ok(rel)),
+            _ => out.push(Found::File(rel)),
         }
     }
     out.extend(
@@ -281,7 +310,9 @@ pub fn build(
 ) -> Result<Manifest> {
     let mut git = git::state(root)?;
     git.untracked.retain(|p| p != ARCHIVE_MANIFEST);
-    let (candidates, walk_skipped) = candidates(root, excludes, &git.untracked)?;
+    let (candidates, walk_skipped, partial_dirs) = candidates(root, excludes, &git.untracked)?;
+    // Not "synced by nobody": rsync's own, removed when the copy completes.
+    git.untracked.retain(|p| !partial::is_partial_dir(p));
     let cache = if use_cache {
         load_cache(root)
     } else {
@@ -340,6 +371,7 @@ pub fn build(
         read_only: is_read_only(root),
         // Best effort: an unreadable trash isn't worth failing a sync over.
         trash: trash::summary(root).unwrap_or_default(),
+        partials: partial::pieces(root, &partial_dirs),
     })
 }
 

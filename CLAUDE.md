@@ -106,7 +106,8 @@ hashing, cache · diff.rs three-way classify · status.rs report/preflight/rende
 · sync.rs plan, conflicts, space check, rsync, trash moves, next_base ·
 remote.rs ssh, remote manifest, run_script, write_file, free_bytes ·
 archive.rs archive + restore · scope.rs partial-sync paths · trash.rs trash
-listing/emptying · oplog.rs .projsync/log · verify.rs · ignore.rs · lock.rs ·
+listing/emptying · partial.rs `.rsync-partial` pieces (found by the
+manifest walk, shown in status/trash, removed by `trash empty`) · oplog.rs .projsync/log · verify.rs · ignore.rs · lock.rs ·
 progress.rs · state.rs base.json, write_atomic · util.rs
 
 ## Build & test

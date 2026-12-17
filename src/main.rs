@@ -265,7 +265,7 @@ fn run(cli: Cli) -> Result<()> {
             path,
         } => {
             if trash_only {
-                let m = projsync::manifest::trash_only(&git::resolve_root(&path)?)?;
+                let m = remote::local_trash(&path)?;
                 serde_json::to_writer(std::io::stdout().lock(), &m)?;
                 println!();
                 return Ok(());
@@ -519,14 +519,19 @@ remote = {}
 }
 
 fn trash(action: Option<TrashCmd>) -> Result<()> {
-    use projsync::{config::Remote, trash as t};
+    use projsync::{config::Remote, partial, trash as t};
     let root = here()?;
     let cfg = Config::load(&root)?;
-    let local = t::summary(&root)?;
+    let local = remote::local_trash(&root)?;
     let remote = remote::trash_of(&cfg)?;
     let sides = [
-        ("local", root.display().to_string(), local),
-        ("remote", cfg.remote.clone(), remote.trash),
+        (
+            "local",
+            root.display().to_string(),
+            local.trash,
+            local.partials,
+        ),
+        ("remote", cfg.remote.clone(), remote.trash, remote.partials),
     ];
     let Some(TrashCmd::Empty {
         local: only_local,
@@ -535,17 +540,21 @@ fn trash(action: Option<TrashCmd>) -> Result<()> {
         yes,
     }) = action
     else {
-        for (name, place, runs) in &sides {
-            let (files, bytes) = t::total(runs);
-            if runs.is_empty() {
+        for (name, place, runs, pieces) in &sides {
+            if runs.is_empty() && pieces.is_empty() {
                 println!("{name:6} ({place}): empty");
                 continue;
             }
-            println!(
-                "{name:6} ({place}): {} run(s), {files} file(s), {}",
-                runs.len(),
-                human_size(bytes)
-            );
+            let (files, bytes) = t::total(runs);
+            if runs.is_empty() {
+                println!("{name:6} ({place}): trash empty");
+            } else {
+                println!(
+                    "{name:6} ({place}): {} run(s), {files} file(s), {}",
+                    runs.len(),
+                    human_size(bytes)
+                );
+            }
             for r in runs {
                 println!(
                     "    {}  {:>6} file(s)  {:>9}",
@@ -553,6 +562,16 @@ fn trash(action: Option<TrashCmd>) -> Result<()> {
                     r.files,
                     human_size(r.bytes)
                 );
+            }
+            if !pieces.is_empty() {
+                let (n, bytes) = partial::total(pieces);
+                println!(
+                    "    interrupted copies: {n} part(s), {} (a rerun resumes from them)",
+                    human_size(bytes)
+                );
+                for p in pieces {
+                    println!("        {}  {:>9}", p.path, human_size(p.bytes));
+                }
             }
         }
         return Ok(());
@@ -566,64 +585,92 @@ fn trash(action: Option<TrashCmd>) -> Result<()> {
         // Unknown names are kept when an age is asked for.
         Some(days) => t::stamp_secs(name).is_some_and(|s| now - s > days as i64 * 86_400),
     };
-    let mut chosen: Vec<(&str, Vec<String>, u64, u64)> = Vec::new();
-    for (name, _, runs) in &sides {
+    struct Chosen<'a> {
+        side: &'a str,
+        runs: Vec<String>,
+        files: u64,
+        bytes: u64,
+        /// `.rsync-partial` folders (only when no age is given).
+        partial_dirs: Vec<String>,
+        pieces: (u64, u64),
+    }
+    let mut chosen: Vec<Chosen> = Vec::new();
+    for (name, _, runs, pieces) in &sides {
         if (*name == "local" && only_remote) || (*name == "remote" && only_local) {
             continue;
         }
         let pick: Vec<&t::TrashRun> = runs.iter().filter(|r| old_enough(&r.name)).collect();
-        if pick.is_empty() {
+        // Pieces carry no date: --older-than keeps them.
+        let pieces: &[partial::Piece] = if older_than.is_some() { &[] } else { pieces };
+        if pick.is_empty() && pieces.is_empty() {
             continue;
         }
-        let files = pick.iter().map(|r| r.files).sum();
-        let bytes = pick.iter().map(|r| r.bytes).sum();
-        chosen.push((
-            name,
-            pick.iter().map(|r| r.name.clone()).collect(),
-            files,
-            bytes,
-        ));
+        chosen.push(Chosen {
+            side: name,
+            runs: pick.iter().map(|r| r.name.clone()).collect(),
+            files: pick.iter().map(|r| r.files).sum(),
+            bytes: pick.iter().map(|r| r.bytes).sum(),
+            partial_dirs: partial::dirs(pieces),
+            pieces: partial::total(pieces),
+        });
     }
     if chosen.is_empty() {
         println!("Nothing to delete.");
         return Ok(());
     }
-    if remote.read_only && chosen.iter().any(|c| c.0 == "remote") {
+    if remote.read_only && chosen.iter().any(|c| c.side == "remote") {
         bail!(
             "the remote {} is read-only; its trash can't be emptied",
             cfg.remote
         );
     }
-    for (name, runs, files, bytes) in &chosen {
-        println!(
-            "{name}: {} run(s), {files} file(s), {}: {}",
-            runs.len(),
-            human_size(*bytes),
-            runs.join(", ")
-        );
+    let describe = |c: &Chosen| {
+        let mut parts = Vec::new();
+        if !c.runs.is_empty() {
+            parts.push(format!(
+                "{} run(s), {} file(s), {}: {}",
+                c.runs.len(),
+                c.files,
+                human_size(c.bytes),
+                c.runs.join(", ")
+            ));
+        }
+        if c.pieces.0 > 0 {
+            parts.push(format!(
+                "{} interrupted-copy part(s), {} (a rerun of that copy starts over)",
+                c.pieces.0,
+                human_size(c.pieces.1)
+            ));
+        }
+        parts.join("; ")
+    };
+    for c in &chosen {
+        println!("{}: {}", c.side, describe(c));
     }
     if !yes && !sync::confirm("PERMANENTLY delete these files?")? {
         println!("Aborted; nothing deleted.");
         return Ok(());
     }
     let _lock = projsync::lock::acquire(&root, "trash empty")?;
-    for (name, runs, files, bytes) in &chosen {
-        let target = if *name == "local" {
+    for c in &chosen {
+        let target = if c.side == "local" {
             Remote::Local(root.clone())
         } else {
             remote::resolve(&cfg.remote)?
         };
-        t::empty(&target, runs)?;
-        let mut log = projsync::oplog::Log::start(&root, &format!("trash empty  {name}"));
-        log.line(&format!(
-            "deleted {} run(s), {files} file(s), {}: {}",
-            runs.len(),
-            human_size(*bytes),
-            runs.join(", ")
-        ));
+        if !c.runs.is_empty() {
+            t::empty(&target, &c.runs)?;
+        }
+        if !c.partial_dirs.is_empty() {
+            partial::remove(&target, &c.partial_dirs)?;
+        }
+        let mut log = projsync::oplog::Log::start(&root, &format!("trash empty  {}", c.side));
+        log.line(&format!("deleted {}", describe(c)));
         println!(
-            "Deleted {files} file(s), {} from the {name} trash.",
-            human_size(*bytes)
+            "Deleted {} file(s), {} on {}.",
+            c.files + c.pieces.0,
+            human_size(c.bytes + c.pieces.1),
+            c.side
         );
     }
     Ok(())

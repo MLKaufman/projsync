@@ -5,6 +5,7 @@ use crate::{
     diff::{self, Action, Item},
     git::GitState,
     manifest::{Manifest, Skipped},
+    partial::{self, Piece},
     remote, state,
     trash::{self, TrashRun},
     util::{human_size, list_limit, more_line, short},
@@ -25,6 +26,9 @@ pub struct Side {
     pub read_only: bool,
     #[serde(default)]
     pub trash: Vec<TrashRun>,
+    /// Pieces of interrupted copies (`.rsync-partial/`).
+    #[serde(default)]
+    pub partials: Vec<Piece>,
 }
 
 impl Side {
@@ -37,6 +41,7 @@ impl Side {
             skipped: m.skipped,
             read_only: m.read_only,
             trash: m.trash,
+            partials: m.partials,
         }
     }
 }
@@ -249,6 +254,22 @@ pub fn render(r: &Report, verbose: bool) -> String {
             o,
             "\ntrash: {} (see `projsync trash`; `projsync trash empty` deletes it)",
             trash.join("; ")
+        );
+    }
+    let pieces: Vec<String> = [("local", &r.local), ("remote", &r.remote)]
+        .into_iter()
+        .filter(|(_, s)| !s.partials.is_empty())
+        .map(|(name, s)| {
+            let (n, bytes) = partial::total(&s.partials);
+            format!("{n} part(s) on {name}, {}", human_size(bytes))
+        })
+        .collect();
+    if !pieces.is_empty() {
+        let _ = writeln!(
+            o,
+            "\ninterrupted copies: {} in .rsync-partial/ (rerun push/pull to resume; \
+             `projsync trash empty` deletes leftovers)",
+            pieces.join("; ")
         );
     }
     let (n, bytes) = r.count(Action::InSync);

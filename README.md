@@ -310,7 +310,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
 | `restore <remote> <dir> [--only PATH]...` | `git clone` the repo the archive came from (its `origin`), then `pull` the data (`--only`: just those folders; `projsync pull` gets the rest later). Works on read-only archives. |
 | `verify [path]` / `verify --remote` | Re-read every file listed in `MANIFEST.blake3` and report any that changed, went missing or can't be read; also lists files added since the archive was written. Read-only, so it works on sealed archives. `--remote` verifies this project's remote from your machine. |
-| `trash` / `trash empty [--local\|--remote] [--older-than DAYS]` | List what `--propagate-deletes` moved aside on each side, or delete it permanently (asks first). |
+| `trash` / `trash empty [--local\|--remote] [--older-than DAYS]` | List what `--propagate-deletes` moved aside on each side, and pieces of interrupted copies, or delete them permanently (asks first). |
 | `log [-n N] [-v]` | What the last N runs (default 10) changed: every file pushed, pulled, copied or trashed, and whether the run finished. |
 | `completions <shell>` | Print a tab-completion script (see Install). |
 | `manifest [--json] [--rehash] [path]` | List ignored files with hashes (what status runs over ssh). |
@@ -368,7 +368,7 @@ deletes, and a read-only archive is never changed.
 `status` shows how much is in the trash. `projsync trash` lists it on both
 sides, run by run; `projsync trash empty` deletes it permanently after asking
 (`--local` or `--remote` for one side, `--older-than DAYS` to keep recent
-runs).
+runs). Both also cover pieces of [interrupted copies](#interrupted-transfers).
 
 ### Log
 
@@ -394,6 +394,16 @@ copy is complete. The base isn't updated for that direction, so the next
 `projsync status` shows the file as still to push (or pull), and rerunning
 the same command resumes from the copied part. `.rsync-partial/` folders are
 never synced.
+
+`status` says when pieces are waiting:
+
+```text
+interrupted copies: 1 part(s) on remote, 462.2 MiB in .rsync-partial/ (rerun push/pull to resume; `projsync trash empty` deletes leftovers)
+```
+
+`projsync trash` lists them, and `projsync trash empty` deletes pieces you
+won't resume (for example, of a file you've since deleted); a later copy of
+that file then starts from scratch. `--older-than` keeps them.
 
 ## How it works
 

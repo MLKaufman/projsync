@@ -49,6 +49,16 @@ pub fn local_manifest(root: &Path, rehash: bool, progress: Option<&str>) -> Resu
     manifest::build(&root, &Excludes::new(&patterns)?, !rehash, progress)
 }
 
+/// Trash, interrupted-copy pieces and read-only flag of the clone at `root`
+/// (no hashing), using that clone's own excludes.
+pub fn local_trash(root: &Path) -> Result<Manifest> {
+    let root = git::resolve_root(root)?;
+    let patterns = Config::load_optional(&root)?
+        .map(|c| c.exclude)
+        .unwrap_or_default();
+    manifest::trash_only(&root, &Excludes::new(&patterns)?)
+}
+
 pub fn fetch_manifest(cfg: &Config, rehash: bool) -> Result<Manifest> {
     manifest_of(
         &cfg.remote,
@@ -96,7 +106,7 @@ pub fn manifest_of(
 /// The trash of the configured remote (cheap: no files are listed).
 pub fn trash_of(cfg: &Config) -> Result<Manifest> {
     let m = match Remote::parse(&cfg.remote)? {
-        Remote::Local(p) => manifest::trash_only(&git::resolve_root(&p)?)?,
+        Remote::Local(p) => local_trash(&p)?,
         Remote::Ssh { host, path } => ssh_manifest(&host, &path, &cfg.remote_bin, " --trash-only")?,
     };
     if m.version != MANIFEST_VERSION {

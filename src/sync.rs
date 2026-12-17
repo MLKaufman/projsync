@@ -998,6 +998,7 @@ mod tests {
             bytes: 0,
             read_only: false,
             trash: vec![],
+            partials: vec![],
             skipped: skipped
                 .iter()
                 .map(|p| Skipped {
