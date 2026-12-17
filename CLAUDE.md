@@ -72,7 +72,9 @@ trash [empty] | log | completions | manifest
    space check (df, only with --check-space) → confirm → conflict copies →
    rsync push → rsync pull → deletions (trash). base.json is saved, and the
    step appended to .projsync/log, after each step that succeeds.
-6. rsync: `-t --partial -0 --files-from` over the shared ssh connection.
+6. rsync: `-t -I --partial -0 --files-from` over the shared ssh connection,
+   announced by "pushing/pulling N file(s), size"; `--progress` is on by
+   default when stdout is a terminal (`--no-progress` turns it off).
 
 ## Invariants — don't break these
 - push never writes locally; pull never writes to the remote

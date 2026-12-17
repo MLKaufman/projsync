@@ -389,7 +389,7 @@ On the Mac:
 mkdir -p data results
 echo a > data/a.csv
 mkfile 500m data/big.bin
-projsync push --progress
+projsync push        # expect "pushing N file(s), ..." then rsync progress
 ```
 
 On Alpine, create a file that only exists there:

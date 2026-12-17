@@ -306,7 +306,7 @@ in it. A clone can override `remote`/`remote_bin` for itself in
 |---|---|
 | `ignore <path or pattern>...` | Stop projsync syncing something: adds it to `exclude` in `.projsync.toml`, keeping the file's comments and layout. An existing path is anchored to its location (`/analysis/.venv/`); anything else is a pattern (`.venv`, `*.log`) matching at any depth. `.gitignore` is not changed; it notes when a path isn't git-ignored or is tracked by git. |
 | `status [paths...] [--json] [-v]` | Read-only: what push/pull would do, conflicts, git problems, untracked-but-not-ignored files (synced by nobody). |
-| `push` / `pull` / `sync` `[paths...]` | Copy one-sided changes with rsync, optionally only under some paths (see below). Shows the plan and asks first (`--yes` skips; long plans list 20 files per section, `-v` for all). `--progress` for rsync progress; `--propagate-deletes` to apply deletions (see below). |
+| `push` / `pull` / `sync` `[paths...]` | Copy one-sided changes with rsync, optionally only under some paths (see below). Shows the plan and asks first (`--yes` skips; long plans list 20 files per section, `-v` for all). rsync's per-file progress is shown at a terminal (`--no-progress` hides it, `--progress` forces it); `--propagate-deletes` to apply deletions (see below). |
 | `archive [--read-only]` | `sync`, then re-read every file on the remote from disk, check it matches local, write `MANIFEST.blake3` there; `--read-only` then runs `chmod -R a-w` on the remote clone. |
 | `restore <remote> <dir> [--only PATH]...` | `git clone` the repo the archive came from (its `origin`), then `pull` the data (`--only`: just those folders; `projsync pull` gets the rest later). Works on read-only archives. |
 | `verify [path]` / `verify --remote` | Re-read every file listed in `MANIFEST.blake3` and report any that changed, went missing or can't be read; also lists files added since the archive was written. Read-only, so it works on sealed archives. `--remote` verifies this project's remote from your machine. |
@@ -439,6 +439,13 @@ archive: `chmod -R u+w` on it.
 Hashing that takes more than a couple of seconds prints a progress line
 every 10 seconds (bytes, files, speed, time left), for both sides when they
 hash at the same time. Files of 64 MiB and up are hashed on several cores.
+
+While copying, each direction starts with a line like
+`pushing 40 file(s), 12.3 GiB (local → remote)...`, followed by rsync's
+per-file progress (percent, speed, time left) when the output is a terminal.
+`--no-progress` turns that off; `--progress` turns it on when the output is
+piped or logged. There is no overall total across files: the macOS rsync
+can't report one.
 
 ## Development
 

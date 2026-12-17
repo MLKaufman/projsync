@@ -93,7 +93,7 @@ pub enum Resolution {
 pub struct Opts {
     /// Skip the confirmation prompt (and, without a strategy, skip conflicts).
     pub yes: bool,
-    /// Pass --progress to rsync.
+    /// Pass --progress to rsync (main.rs: on by default at a terminal).
     pub progress: bool,
     /// Conflicts: this side's version wins.
     pub prefer: Option<Side>,
@@ -503,6 +503,18 @@ pub fn run(root: &Path, cfg: &Config, dir: Direction, opts: Opts) -> Result<Outc
                 continue;
             }
             let paths: Vec<&str> = list.iter().map(|t| t.path.as_str()).collect();
+            let bytes: u64 = list.iter().map(|t| t.entry.size).sum();
+            println!(
+                "{} {} file(s), {} ({})...",
+                if push { "pushing" } else { "pulling" },
+                list.len(),
+                human_size(bytes),
+                if push {
+                    "local → remote"
+                } else {
+                    "remote → local"
+                },
+            );
             rsync(root, cfg, &paths, push, opts.progress)?;
             applied.extend(list);
             state::save_base(root, &next_base(&old, &report, &applied, &[]))?;

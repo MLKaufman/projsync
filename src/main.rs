@@ -9,7 +9,7 @@ use projsync::{
     sync::{self, Direction, Side},
     util::human_size,
 };
-use std::{fs, path::PathBuf};
+use std::{fs, io::IsTerminal, path::PathBuf};
 
 /// Mirror git-ignored project data between a local clone and an HPC clone.
 #[derive(Parser)]
@@ -166,9 +166,12 @@ struct TransferArgs {
     /// Don't ask for confirmation
     #[arg(short, long)]
     yes: bool,
-    /// Show per-file rsync progress
-    #[arg(long)]
+    /// Show rsync's per-file progress (default: on when output is a terminal)
+    #[arg(long, overrides_with = "no_progress")]
     progress: bool,
+    /// Don't show rsync's per-file progress, even at a terminal
+    #[arg(long, overrides_with = "progress")]
+    no_progress: bool,
     /// List every file in the plan (default: the first 20 per section)
     #[arg(short, long)]
     verbose: bool,
@@ -341,7 +344,7 @@ fn transfer(dir: Direction, a: PathTransferArgs) -> Result<()> {
 fn sync_opts(a: TransferArgs) -> sync::Opts {
     sync::Opts {
         yes: a.yes,
-        progress: a.progress,
+        progress: !a.no_progress && (a.progress || std::io::stdout().is_terminal()),
         prefer: a.prefer.map(|p| match p {
             PreferArg::Local => Side::Local,
             PreferArg::Remote => Side::Remote,

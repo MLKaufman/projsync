@@ -30,6 +30,10 @@ fn push_copies_local_changes_only() {
 
     let out = ok(&f, &["push", "--yes"]);
     assert!(
+        out.contains("pushing 1 file(s), 5 B (local → remote)..."),
+        "{out}"
+    );
+    assert!(
         out.contains("Done: pushed 1 file(s), pulled 0 file(s)"),
         "{out}"
     );
@@ -114,6 +118,22 @@ fn sync_both_ways_then_follow_up_changes_use_base() {
             s("results/r.csv", "in_sync"),
         ]
     );
+}
+
+#[test]
+fn progress_flags_are_accepted_and_the_last_one_wins() {
+    let f = Fixture::new();
+    write(&f.remote, "results/r.csv", "remote");
+    let out = ok(&f, &["pull", "--yes", "--progress", "--no-progress"]);
+    assert!(
+        out.contains("pulling 1 file(s), 6 B (remote → local)..."),
+        "{out}"
+    );
+    // --no-progress won: rsync printed no per-file progress.
+    assert!(!out.contains("100%"), "{out}");
+    write(&f.remote, "results/r.csv", "remote 2");
+    let out = ok(&f, &["pull", "--yes", "--no-progress", "--progress"]);
+    assert!(out.contains("100%"), "{out}");
 }
 
 #[test]
