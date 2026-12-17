@@ -1,7 +1,7 @@
 //! Per-side manifest of ignored files: path, size, mtime, blake3.
 
 use crate::{
-    config::STATE_DIR,
+    config::{PARTIAL_DIR, STATE_DIR},
     git,
     git::GitState,
     progress::{self, Counter},
@@ -128,6 +128,7 @@ impl Excludes {
         if path == STATE_DIR
             || path == ARCHIVE_MANIFEST
             || path.starts_with(&format!("{STATE_DIR}/"))
+            || path.split('/').any(|c| c == PARTIAL_DIR)
         {
             return true;
         }
@@ -520,6 +521,15 @@ mod tests {
         );
         assert!(e.is_excluded("a/b/c"));
         assert!(!e.is_excluded("x/a/b/c"));
+    }
+
+    #[test]
+    fn rsync_partial_dirs_are_always_excluded() {
+        let e = ex(&[]);
+        assert!(e.is_excluded(".rsync-partial/x"));
+        assert!(e.is_excluded("data/.rsync-partial/big.bin"));
+        assert!(e.is_excluded_dir("a/b/.rsync-partial"));
+        assert!(!e.is_excluded("data/.rsync-partial.txt"));
     }
 
     #[test]

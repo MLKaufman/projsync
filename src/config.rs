@@ -9,6 +9,11 @@ use std::{
 pub const CONFIG_FILE: &str = ".projsync.toml";
 /// Git-ignored per-clone state directory (base manifest, hash cache).
 pub const STATE_DIR: &str = ".projsync";
+/// Where rsync keeps the piece of a file whose copy was interrupted, inside
+/// the destination file's folder (`--partial-dir`). The real file is only
+/// replaced once its copy is complete; a rerun resumes from the piece.
+/// Never synced, at any depth.
+pub const PARTIAL_DIR: &str = ".rsync-partial";
 
 /// Exclude patterns `projsync init` writes into a new .projsync.toml:
 /// environments, caches and workflow scratch that can be rebuilt and

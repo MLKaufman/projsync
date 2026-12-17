@@ -410,6 +410,20 @@ Check on both machines that file modification times match (`ls -l`), and
 that `projsync status` shows nothing to do afterwards. Run `projsync status`
 twice: the second run should be fast (cached hashes).
 
+Then an interrupted copy, on the Mac:
+
+```bash
+mkfile 2g data/big.bin        # replaces the 500 MB file
+projsync push --yes           # press Ctrl-C partway through the copy
+```
+
+Expect `INCOMPLETE`-style "rsync … failed … rerun to resume". On Alpine,
+`ls -la data data/.rsync-partial`: `big.bin` is still the old 500 MB file and
+the copied part sits in `.rsync-partial/`. Back on the Mac, `projsync status`
+must show `data/big.bin` as **to push, not a conflict**; `projsync push --yes`
+finishes it, and afterwards `data/.rsync-partial/` is gone on Alpine.
+**Report** a conflict here, or a truncated `big.bin` on Alpine.
+
 ### B5. Conflict copies on Alpine
 
 Edit `data/a.csv` differently on both machines, then

@@ -385,6 +385,16 @@ logged too. `projsync log` shows the most recent runs.
 naming the one in progress. A lock left by a crashed or interrupted run on the
 same machine is cleared automatically.
 
+### Interrupted transfers
+
+If a copy is cut off (Ctrl-C, a dropped connection, a closed laptop), nothing
+is half-replaced: rsync keeps the part it copied in a hidden `.rsync-partial/`
+folder next to the file, and the real file keeps its old contents until its
+copy is complete. The base isn't updated for that direction, so the next
+`projsync status` shows the file as still to push (or pull), and rerunning
+the same command resumes from the copied part. `.rsync-partial/` folders are
+never synced.
+
 ## How it works
 
 Git and GitHub carry tracked files; projsync carries the git-ignored data
@@ -399,8 +409,8 @@ and you approve the plan:
 
 Details:
 
-- Candidates: git-ignored, untracked files, minus excludes, `.projsync/` and
-  `MANIFEST.blake3`. git lists them with wholly ignored folders collapsed,
+- Candidates: git-ignored, untracked files, minus excludes, `.projsync/`,
+  `.rsync-partial/` and `MANIFEST.blake3`. git lists them with wholly ignored folders collapsed,
   and projsync walks those folders itself, never opening an excluded one, so
   a huge `renv/library`, `.venv` or Nextflow `work/` costs almost nothing.
   Nested git repositories and symlinks are skipped (listed).
@@ -410,7 +420,7 @@ Details:
 - The last synced state is `.projsync/base.json` in the local clone; local vs
   remote vs base decides push / pull / conflict. It is updated only after
   rsync succeeds.
-- Transfers: `rsync -t -I --partial --files-from` over one shared ssh connection
+- Transfers: `rsync -t -I --partial-dir=.rsync-partial --files-from` over one shared ssh connection
   (ControlMaster), so Duo is answered once per 30 minutes.
 - Remote paths must be plain (no spaces or shell characters): macOS's
   built-in rsync has no `--protect-args`.

@@ -137,6 +137,37 @@ fn progress_flags_are_accepted_and_the_last_one_wins() {
 }
 
 #[test]
+fn an_interrupted_copy_is_still_a_push_and_resumes() {
+    let f = Fixture::new();
+    write(&f.local, "data/big.bin", "old");
+    write(&f.remote, "data/big.bin", "old");
+    ok(&f, &["sync", "--yes"]);
+
+    // A push of the new version was cut off: rsync left the copied part in
+    // .rsync-partial/ next to the destination and the real file untouched.
+    let new: String = (0..200_000)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    write(&f.local, "data/big.bin", &new);
+    write(&f.remote, "data/.rsync-partial/big.bin", &new[..80_000]);
+
+    let st = actions(&f.status());
+    assert_eq!(
+        st,
+        vec![s("data/big.bin", "push")],
+        "not a conflict, and the partial folder is never listed"
+    );
+
+    ok(&f, &["push", "--yes"]);
+    assert_eq!(read(&f.remote, "data/big.bin"), new);
+    assert!(
+        !f.remote.join("data/.rsync-partial").exists(),
+        "rsync removes the partial folder once the file is complete"
+    );
+    assert_eq!(actions(&f.status()), vec![s("data/big.bin", "in_sync")]);
+}
+
+#[test]
 fn pull_only_pulls() {
     let f = Fixture::new();
     write(&f.local, "data/l.txt", "l");

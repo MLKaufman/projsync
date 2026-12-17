@@ -11,7 +11,7 @@
 //! `push` never changes local files and `pull` never changes remote files.
 
 use crate::{
-    config::{Config, Remote, STATE_DIR},
+    config::{Config, PARTIAL_DIR, Remote, STATE_DIR},
     diff::{Action, Item},
     manifest::FileEntry,
     oplog,
@@ -920,7 +920,7 @@ fn copy_local(root: &Path, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// `rsync -t --partial --files-from` between the two clone roots.
+/// `rsync -t -I --partial-dir --files-from` between the two clone roots.
 fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) -> Result<()> {
     let list = root
         .join(STATE_DIR)
@@ -936,7 +936,10 @@ fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) 
     let mut cmd = Command::new("rsync");
     // -I: we only list files known to differ, so never let rsync's quick
     // check (same size and mtime) skip one.
-    cmd.args(["-t", "-I", "--partial", "-0"])
+    // --partial-dir: an interrupted file waits in PARTIAL_DIR, so the real
+    // file is never replaced by a truncated piece and a rerun resumes.
+    cmd.args(["-t", "-I", "-0"])
+        .arg(format!("--partial-dir={PARTIAL_DIR}"))
         .arg(format!("--files-from={}", list.display()));
     if progress {
         cmd.arg("--progress");
@@ -958,7 +961,7 @@ fn rsync(root: &Path, cfg: &Config, paths: &[&str], push: bool, progress: bool) 
     if !status.success() {
         bail!(
             "rsync {src} → {dst} failed ({status}); the base was not updated for this direction. \
-             Rerun to resume (partial files are kept)."
+             An interrupted file was not replaced (its copied part waits in {PARTIAL_DIR}/); rerun to resume."
         );
     }
     Ok(())

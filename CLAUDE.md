@@ -19,7 +19,8 @@ free-space check (`--check-space`, opt-in), an operation log (`log`), and `trash
 Untested for real: ssh + ControlMaster/Duo, macOS openrsync talking to
 Alpine's GNU rsync, the remote `sh -s` scripts (conflict copies, trash moves,
 trash empty, chmod, MANIFEST write), `df -Pk` on Alpine storage (quotas it
-can't see), `--progress-label` and `--trash-only` over ssh. Treat bug reports from
+can't see), `--progress-label` and `--trash-only` over ssh, `--partial-dir`
+with GNU rsync receiving (tested only with macOS openrsync). Treat bug reports from
 the first Alpine run as top priority.
 
 License: MIT (LICENSE). Open housekeeping: no CI yet (GitHub Actions running
@@ -40,8 +41,9 @@ remote_bin = "~/.cargo/bin/projsync"         # optional; left unquoted so ~ expa
   clone only), `hashcache.json` (per side), `config.toml` (per-clone override
   of `remote`/`remote_bin`, written by restore), `lock`, `trash/<stamp>/`,
   `log` (append-only text, one block per run that changed something).
-- `MANIFEST.blake3` at the archive root (b3sum format). `.projsync/` and
-  `MANIFEST.blake3` are always excluded.
+- `MANIFEST.blake3` at the archive root (b3sum format). `.projsync/`,
+  `MANIFEST.blake3` and `.rsync-partial/` at any depth (config::PARTIAL_DIR)
+  are always excluded.
 
 ## Commands
 init | ignore | status | push | pull | sync | archive | restore | verify |
@@ -72,7 +74,9 @@ trash [empty] | log | completions | manifest
    space check (df, only with --check-space) → confirm → conflict copies →
    rsync push → rsync pull → deletions (trash). base.json is saved, and the
    step appended to .projsync/log, after each step that succeeds.
-6. rsync: `-t -I --partial -0 --files-from` over the shared ssh connection,
+6. rsync: `-t -I --partial-dir=.rsync-partial -0 --files-from` over the
+   shared ssh connection (an interrupted file never replaces the real one, and
+   a rerun resumes from the piece),
    announced by "pushing/pulling N file(s), size"; `--progress` is on by
    default when stdout is a terminal (`--no-progress` turns it off).
 
